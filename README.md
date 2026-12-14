@@ -4,7 +4,7 @@ A light weight chrome extension that lets you create, view and edit markdown fil
 
 ## Install
 
-The extension comes with its browser bundle in `vendor/`. You can install it in Chrome directly from the extracted project folder.
+The extension comes with its browser bundle in `vendor/`. You can install it in Chrome directly from the extracted project folder. Node.js and `npm install` are only needed to rebuild the bundle or run the tests.
 
 1. Open `chrome://extensions` in Chrome.
 2. Turn on **Developer mode**, click **Load unpacked**, and select this folder.
@@ -14,21 +14,24 @@ The extension comes with its browser bundle in `vendor/`. You can install it in 
 ## Features
 
 - Automatically opens markdown viewer on markdown files
-- Autosave Drafts
+- Drafts autosave in the current Chrome profile and appear under **Drafts** in the toolbar menu after Chrome restarts. Wait for **Draft saved** before quitting.
 - View recently opened files
+- Folder file lists are cached for the browser session. Use **Refresh folder** to rescan after adding, deleting, or renaming files.
+- Hover over subfolders to open cascading side menus. Click a folder to make it the main menu. Reopening the menu resets to the current file’s folder. Use arrow keys to navigate and Escape to close a level.
+- The main folder list has parent-folder and reload icons in its footer. Cascading subfolders have no reload controls.
+- Obsidian-style `[[note]]` links open local Markdown notes, including paths relative to an ancestor folder. In Edit mode, Command-click opens a link.
+- Opening another file updates the browser URL. Reload, Back, and Forward keep the correct file and restore its saved draft.
+- Private notes between `%%` markers stay in the Markdown and remain visible in Edit mode; Read mode and printing hide them.
 - Live Preview editor
-- Extended markdown support
-- Zoom and Font Adjustments
+- Centered document zoom and a light/dark toggle that follows your system until you choose a theme.
+- Single line breaks stay visible. Use `\newpage` or `{{< pagebreak >}}` on its own line to start a new printed page.
+- Markdown tables preview row by row. Click a row or move the caret into it to edit its Markdown.
+- new table column created when pressing tab after writing: `| column 1 `
+- table header is established after pressing enter on a row of new table cells.
+- Click task checkboxes in Read or Edit mode to update the Markdown. Typing `- []` or `-[]` expands to `- [ ]`.
+- Extended syntax includes footnotes, heading IDs, definition lists, emoji shortcodes, highlights, subscripts, superscripts, automatic links, and syntax highlighting for fenced code blocks in Read mode.
+- Inline images with `![[image.jpg]]`. Use a path relative, an absolute local path, or an HTTP(S) image URL.
+- Print Button with PDF Export
+- Save As and download options
 - Offline Support
-- Tables Support
-- Tab inside a table to create new table column
-- Page breaks via `\newpage` or `{{< pagebreak >}}`
-- Checkbox support with live updates in read mode
-- Inline images via `![[image.jpg]` tag. local, relative and web urls supported.
-- Print Button with PDF Support
-- Save As and File Download Buttons
-- Dark mode
 
-## Help
-- Head to [Markdown Guide](https://www.markdownguide.org/) to learn how to write in markdown.
-- Set Chrome as your default app for markdown files to open files automatically. ([Mac](https://www.atf.gov/media/14751/download), [PC](https://support.microsoft.com/en-us/windows/apps/change-default-apps-in-windows))

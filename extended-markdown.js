@@ -1,10 +1,62 @@
 import { gemoji } from 'gemoji';
 import highlighter from 'highlight.js/lib/common';
+import xml from 'highlight.js/lib/languages/xml';
+
+const htmlScriptTypes = new Map([
+  ['module', 'javascript'],
+  ['importmap', 'json'],
+  ['speculationrules', 'json'],
+  ['text/jsx', 'javascript'],
+  ['text/tsx', 'typescript'],
+  ['text/x-template', 'xml']
+]);
+
+function scriptLanguage(attributes) {
+  const attribute = /([^\s=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s]+)))?/g;
+  for (const [, name, doubleQuoted, singleQuoted, bare] of attributes.matchAll(attribute)) {
+    if (name.toLowerCase() !== 'type') continue;
+    const type = (doubleQuoted ?? singleQuoted ?? bare ?? '').split(';', 1)[0].trim().toLowerCase();
+    if (!type) return 'javascript';
+    if (type.endsWith('+json')) return 'json';
+    if (/^(?:application|text)\/(?:x-)?(?:java|ecma)script(?:1\.[0-5])?$/.test(type)) return 'javascript';
+    const language = type.split('/').at(-1).replace(/^x-/, '');
+    return htmlScriptTypes.get(type) ?? language;
+  }
+}
+
+highlighter.registerLanguage('html-script-types', api => {
+  const grammar = xml(api);
+  delete grammar.aliases;
+  const scriptIndex = grammar.contains.findIndex(mode => mode.keywords?.name === 'script');
+  const script = grammar.contains[scriptIndex];
+  const languageNames = new Map(api.listLanguages().map(name => [api.getLanguage(name), name]));
+  // Each mode must keep a fixed sublanguage. Cache the parsed type across the modes at one tag.
+  let opening, language;
+  const modes = [...languageNames.values(), null].map(name => ({
+    ...script,
+    begin: /<script(?=\s((?:"[^"]*"|'[^']*'|[^"'<>])*)>)/,
+    'on:begin'(match, response) {
+      if (opening !== match[1]) {
+        opening = match[1];
+        const type = scriptLanguage(opening);
+        language = type === undefined ? undefined : languageNames.get(api.getLanguage(type)) ?? null;
+      }
+      if (name !== language) response.ignoreMatch();
+    },
+    starts: { ...script.starts, subLanguage:name }
+  }));
+  grammar.contains.splice(scriptIndex, 0, ...modes);
+  return grammar;
+});
 
 const emojiByName = new Map(gemoji.flatMap(({ names, emoji }) => names.map(name => [name, emoji])));
 export const emojiPattern = /^:([\w+-]+):/;
 export const highlightPattern = /^==(?!=)(\S(?:[^\n]*?\S)?)==(?!=)/;
 export const headingIdPattern = /[ \t]+\{#([\p{L}\p{N}_.:-]+)\}$/u;
+export const wikiLinkPattern = /^\[\[([^\]\n]+)\]\]/;
+export const notePattern = /^%%[\s\S]*?%%/;
+const escapeHtml = value => value.replace(/[&<>"']/g, character =>
+  ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[character]);
 
 export function shortcodeEmoji(shortcode) {
   return emojiByName.get(emojiPattern.exec(shortcode)?.[1]);
@@ -12,8 +64,13 @@ export function shortcodeEmoji(shortcode) {
 
 function highlightCode(source, info) {
   const language = info?.match(/^\S+/)?.[0].toLowerCase();
-  if (!language || !highlighter.getLanguage(language)) return;
-  return highlighter.highlight(source, { language, ignoreIllegals:true }).value;
+  const definition = language && highlighter.getLanguage(language);
+  // Script examples are also commonly pasted into plain or unlabeled fences.
+  const scriptMarkup = (!language || definition === highlighter.getLanguage('plaintext')) &&
+    /<script(?=[\s>])/i.test(source);
+  const grammar = scriptMarkup || definition === highlighter.getLanguage('xml') ? 'html-script-types' : language;
+  if (!scriptMarkup && !definition) return;
+  return highlighter.highlight(source, { language:grammar, ignoreIllegals:true }).value;
 }
 
 export function codeHighlightRanges(source, info) {
@@ -53,7 +110,7 @@ const footnoteStart = /^ {0,3}\[\^([^\s\]]+)\]:[ \t]*/m;
 const footnoteDefinition = /^ {0,3}\[\^([^\s\]]+)\]:[ \t]*([^\n]*(?:\n(?:[ \t]*\n)*(?: {4}|\t)[^\n]*)*)(?:\n|$)/;
 const dedent = source => source.replace(/\n(?: {4}|\t)/g, '\n');
 
-export function extendedMarkdown(renderId) {
+export function extendedMarkdown(renderId, showNotes = () => false) {
   const definitions = new Map();
   const references = new Map();
   const renderedNotes = new Map();
@@ -93,12 +150,50 @@ export function extendedMarkdown(renderId) {
         return `<h${token.depth} id="${match[1]}">${this.parser.parseInline(tokens)}</h${token.depth}>\n`;
       },
       code({ text, lang }) {
+        // Keep the SVG language class so the document renderer can replace the fence with an image.
+        if (/^svg(?:\s|$)/i.test(lang ?? '')) return false;
         const value = highlightCode(text, lang);
         if (value === undefined) return false;
         return `<pre><code class="hljs">${value}\n</code></pre>\n`;
       }
     },
     extensions:[
+      {
+        name:'privateNoteBlock', level:'block',
+        start(source) { return source.search(/^ {0,3}%%/m); },
+        tokenizer(source) {
+          const match = /^ {0,3}%%(?:(?!%%)[\s\S])*%%[ \t]*(?:\n|$)/.exec(source);
+          if (match) return { type:'privateNoteBlock', raw:match[0] };
+        },
+        renderer({ raw }) { return showNotes() ? `<p>${escapeHtml(raw)}</p>` : ''; }
+      },
+      {
+        name:'privateNote', level:'inline',
+        start(source) { return source.indexOf('%%'); },
+        tokenizer(source) {
+          const match = notePattern.exec(source);
+          if (match) return { type:'privateNote', raw:match[0] };
+        },
+        renderer({ raw }) { return showNotes() ? `<span class="md-private-note">${escapeHtml(raw)}</span>` : ''; }
+      },
+      {
+        name:'wikiLink', level:'inline',
+        start(source) { return source.indexOf('[['); },
+        tokenizer(source) {
+          const match = wikiLinkPattern.exec(source);
+          if (!match || this.lexer.state.inLink) return;
+          const [target, ...alias] = match[1].split('|');
+          if (!target.trim()) return;
+          return { type:'wikiLink', raw:match[0], target:target.trim(), label:alias.join('|') || target.trim() };
+        },
+        renderer({ target, label }) {
+          const [path, ...heading] = target.split('#');
+          const file = /\.md$/i.test(path) ? path : `${path}.md`;
+          const href = file.split('/').map(encodeURIComponent).join('/') +
+            (heading.length ? `#${encodeURIComponent(heading.join('#'))}` : '');
+          return `<a href="${escapeHtml(href)}" data-md-wiki="${escapeHtml(target)}">${escapeHtml(label)}</a>`;
+        }
+      },
       inlineFormatting('highlight', '==', highlightPattern, 'mark'),
       inlineFormatting('subscript', '~', /^~(?!~)([^\s~]+)~(?!~)/, 'sub'),
       inlineFormatting('superscript', '^', /^\^(?!\^)([^\s^]+)\^(?!\^)/, 'sup'),

@@ -10,11 +10,14 @@ export function localFileUrl(path) {
   return prefix + encodeURI(normalized).replaceAll('#', '%23').replaceAll('?', '%3F');
 }
 
-function resolveImage(target, baseUrl) {
+const embeddedImage = /^data:image\/(?:png|jpeg|gif|webp|svg\+xml|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[a-z0-9+/]+=*$/i;
+
+function resolveImage(target, baseUrl, standard) {
+  if (embeddedImage.test(target)) return new URL(target);
   try {
     const base = new URL(baseUrl);
     const localBase = base.protocol === 'file:' || base.protocol === 'chrome-extension:';
-    if (localBase && (/^\/(?!\/)/.test(target) || /^[a-z]:[\\/]|^\\\\/i.test(target))) {
+    if (localBase && ((!standard && /^\/(?!\/)/.test(target)) || /^[a-z]:[\\/]|^\\\\/i.test(target))) {
       return new URL(localFileUrl(target));
     }
     const url = new URL(target, base);
@@ -22,18 +25,18 @@ function resolveImage(target, baseUrl) {
   } catch {}
 }
 
-export function createInlineImage(target, baseUrl) {
-  const url = resolveImage(target, baseUrl);
+export function createInlineImage(target, baseUrl, alt) {
+  const url = resolveImage(target, baseUrl, alt !== undefined);
   if (!url) {
     const label = document.createElement('span');
-    label.textContent = `[Image: ${target}]`;
+    label.textContent = `[Image: ${alt || target}]`;
     return label;
   }
   const image = document.createElement('img');
   let name = url.pathname.split('/').pop() || url.hostname;
   try { name = decodeURIComponent(name); } catch {}
   image.className = 'md-inline-image';
-  image.alt = name || 'Embedded image';
+  image.alt = alt ?? (name || 'Embedded image');
   image.referrerPolicy = 'no-referrer';
   image.draggable = false;
   image.src = url.href;

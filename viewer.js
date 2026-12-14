@@ -1,6 +1,35 @@
 (async () => {
   const isExtensionDocument = location.protocol === 'chrome-extension:' && location.pathname === '/new.html';
-  if (!isExtensionDocument && !/\.md$/i.test(location.pathname)) return;
+  const mimeType = document.contentType;
+  const isTextFile = /\.txt$/i.test(location.pathname) && mimeType === 'text/plain';
+  const isMarkdownFile = /\.md$/i.test(location.pathname) &&
+    ['text/plain', 'text/markdown', 'text/x-markdown'].includes(mimeType);
+  if (!isExtensionDocument && !isTextFile && !isMarkdownFile) return;
+
+  if (isTextFile) {
+    const prompt = document.createElement('div');
+    prompt.style.cssText = 'position:fixed;top:12px;right:12px;z-index:2147483647;';
+    const controls = prompt.attachShadow({ mode:'open' });
+    controls.innerHTML = `
+      <style>
+        div { display:flex; gap:4px; padding:4px; border:1px solid GrayText; border-radius:8px;
+          color-scheme:light dark; background:Canvas; color:CanvasText; font:13px system-ui; }
+        button { border:0; border-radius:4px; background:transparent; color:inherit;
+          font:inherit; padding:5px 8px; cursor:pointer; }
+        button:hover { background:ButtonFace; }
+        @media print { div { display:none; } }
+      </style>
+      <div><button type="button">Open as Markdown</button>
+      <button type="button" aria-label="Dismiss Markdown prompt">×</button></div>`;
+    const [open, dismiss] = controls.querySelectorAll('button');
+    const convert = await new Promise(resolve => {
+      open.addEventListener('click', () => resolve(true));
+      dismiss.addEventListener('click', () => resolve(false));
+      document.body.append(prompt);
+    });
+    prompt.remove();
+    if (!convert) return;
+  }
 
   const draftId = isExtensionDocument ? new URLSearchParams(location.search).get('draft') : null;
   let storedDraft;
@@ -17,33 +46,53 @@
     }
   }
 
-  const source = isExtensionDocument ? storedDraft?.markdown ?? '' :
+  const switchedFile = history.state?.markdownFile;
+  const localDocument = !isExtensionDocument && isMarkdownFile && location.protocol === 'file:';
+  if (localDocument && switchedFile && new URL(switchedFile).pathname !== location.pathname) {
+    // Migrate tabs opened before file navigation updated the address bar.
+    location.replace(switchedFile);
+    return;
+  }
+  const openingFile = localDocument ? location.href : switchedFile;
+  let switchedMarkdown;
+  if (openingFile && !draftId) {
+    try {
+      const result = await requestStorage('open-folder-file', {
+        url:openingFile, original:Boolean(history.state?.markdownOriginal)
+      });
+      storedDraft = result.draft;
+      switchedMarkdown = result.markdown;
+    } catch {
+      // Fall back to the document Chrome originally loaded if the file has moved.
+    }
+  }
+  const activeFile = openingFile && (storedDraft || switchedMarkdown !== undefined) ? new URL(openingFile) : null;
+  const source = activeFile ? storedDraft?.markdown ?? switchedMarkdown : isExtensionDocument ? storedDraft?.markdown ?? '' :
     document.querySelector('body > pre')?.textContent ?? document.body?.textContent ?? '';
   let filename = storedDraft?.filename ?? 'Untitled.md';
-  if (!isExtensionDocument) {
-    filename = location.pathname.split('/').pop();
+  if (!storedDraft && (activeFile || !isExtensionDocument)) {
+    filename = (activeFile ?? location).pathname.split('/').pop();
     try { filename = decodeURIComponent(filename); } catch {}
+    if (isTextFile) filename = filename.replace(/\.txt$/i, '.md');
   }
   let savedFilename = filename;
-  const sourceUrl = isExtensionDocument ? storedDraft?.sourceUrl : location.href;
+  let sourceUrl = activeFile?.href ?? (isExtensionDocument ? storedDraft?.sourceUrl : location.href);
   let savedPath = storedDraft?.savedPath;
   let savedAsName = storedDraft?.savedAsName, lastSaveHandle;
-  if (location.protocol === 'file:') {
-    let path = location.pathname;
-    try { path = decodeURIComponent(path); } catch {}
-    if (location.hostname) path = `//${location.hostname}${path}`;
-    else if (/^\/[a-z]:\//i.test(path)) path = path.slice(1).replaceAll('/', '\\');
-    savedPath = path;
+  if (activeFile || (location.protocol === 'file:' && !isTextFile)) {
+    savedPath ??= localMarkdownPath(activeFile ?? location);
   }
   let markdown = source, savedText = source, richEditor = null, editing = false;
   const storageAvailable = Boolean(globalThis.chrome?.runtime?.id);
   let draftWrite, downloadCleanup = false, saveNotice = '';
   let typingTimer, lastEditAt, typingInterval, autosaveBlocked = false;
+  let switchingFile = false, viewingOriginal = Boolean(activeFile && history.state?.markdownOriginal);
   const host = document.createElement('div');
   host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;';
   const root = host.attachShadow({ mode: 'open' });
   root.innerHTML = `
     <style>
+      ${MarkdownEditor.scrollbarStyles}
       :host {
         all:initial; font-family:system-ui,-apple-system,sans-serif; color-scheme:light;
         --surface:#faf9f6; --text:#30342e; --muted:#5c625a; --subtle:#77776e;
@@ -90,17 +139,30 @@
       button:disabled { opacity:.5; cursor:default; }
       button:focus-visible, .filename:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
       .icon-button { width:34px; height:34px; padding:7px; flex:none; }
+      .document-actions {
+        position:absolute; top:calc(32px + .5lh - 17px); inset-inline-end:var(--page-margin); z-index:2; display:flex;
+        font-size:var(--document-font-size, 17px); line-height:1.7;
+      }
+      .document:has(> article:not([hidden]) > :is(h1,h2,h3,h4,h5,h6):first-child) > .document-actions { line-height:1.3; }
+      .document:has(> article:not([hidden]) > h1:first-child) > .document-actions { font-size:calc(2 * var(--document-font-size, 17px)); }
+      .document:has(> article:not([hidden]) > h2:first-child) > .document-actions { font-size:calc(1.5 * var(--document-font-size, 17px)); }
+      .document-actions button { background:var(--surface); }
+      .document-actions button:hover { background:var(--hover); }
       .width-toggle[aria-pressed="true"] { background:var(--panel); color:var(--accent); }
       .width-toggle:hover { background:var(--hover); }
       main { flex:1; min-height:0; overflow:auto; }
-      .document { width:100%; max-width:840px; margin:0 auto; padding:64px 40px 100px; zoom:var(--document-zoom, 1); }
+      .document { --page-margin:40px; position:relative; width:100%; max-width:840px; margin:0 auto; padding:32px var(--page-margin) 100px; zoom:var(--document-zoom, 1); }
       :host([data-wide]) { --print-content-width:257mm; --print-page-height:169.5mm; }
       :host([data-wide]) .document { max-width:1200px; }
       article { font-family:system-ui,-apple-system,sans-serif; font-size:var(--document-font-size, 17px); line-height:1.7; color:var(--text); overflow-wrap:anywhere; }
       article { min-height:50vh; } article > :first-child { margin-top:0; }
+      @media screen {
+        .document > article > :is(h1,h2,h3,h4,h5,h6,p):first-child { padding-inline-end:42px; }
+        .editor .cm-document-first-line { padding-inline-end:42px; }
+      }
       h1,h2,h3,h4,h5,h6 { line-height:1.3; letter-spacing:-.025em; }
       h1 { font-size:2em; } h2 { font-size:1.5em; } a { color:var(--accent); }
-      pre { overflow:auto; background:var(--panel); padding:16px; border-radius:6px; }
+      pre { white-space:pre-wrap; overflow-wrap:anywhere; background:var(--panel); padding:16px; border-radius:6px; }
       code { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:.88em; background:var(--panel); border-radius:3px; padding:2px 4px; }
       pre code { padding:0; }
       mark { background:var(--highlight); color:inherit; }
@@ -112,10 +174,10 @@
       li.task-list-item { list-style:none; }
       .md-read-task { accent-color:var(--accent); vertical-align:middle; margin:0 4px 0 0; }
       .md-read-task:enabled { cursor:pointer; }
-      .hljs-keyword, .hljs-attr, .hljs-selector-tag, .hljs-meta { --code-token:var(--code-keyword); }
+      .hljs-keyword, .hljs-name, .hljs-selector-tag, .hljs-meta { --code-token:var(--code-keyword); }
       .hljs-string, .hljs-number, .hljs-literal, .hljs-regexp { --code-token:var(--code-literal); }
       .hljs-comment, .hljs-quote { --code-token:var(--code-comment); }
-      .hljs-title, .hljs-built_in, .hljs-type { --code-token:var(--code-symbol, var(--accent)); }
+      .hljs-attr, .hljs-title, .hljs-built_in, .hljs-type { --code-token:var(--code-symbol, var(--accent)); }
       :is(.hljs, .md-code-line) span { color:var(--code-token, inherit); }
       blockquote { margin-left:0; padding-left:18px; border-left:3px solid var(--quote-border); color:var(--muted); }
       table { border-collapse:collapse; width:100%; table-layout:fixed; }
@@ -125,9 +187,36 @@
       th { font-weight:650; background:var(--panel); }
       img { max-width:100%; }
       .page-break { border:0; border-top:1px dashed var(--line); margin:24px 0; }
+      .markdown-help { color:var(--text); background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:16px 22px; }
+      .markdown-help::backdrop { background:#0004; }
+      .help-heading { display:flex; align-items:center; justify-content:space-between; gap:32px; }
+      .markdown-help pre { margin:12px 0 0; padding:0; border:0; background:none; }
+      .md-mermaid-image, .md-svg-image { display:block; max-width:100%; height:auto; margin-inline:auto; }
       .md-inline-image { height:auto; vertical-align:middle; }
       hr { border:0; border-top:1px solid var(--line); margin:24px 0; }
       footer { display:flex; gap:12px; justify-content:space-between; padding:10px 24px; font-size:11px; color:var(--subtle); }
+      .footer-left { display:flex; align-items:center; gap:8px; min-width:0; }
+      .folder-picker { position:relative; flex:none; z-index:2; }
+      .folder-toggle[aria-expanded="true"] { background:var(--hover); color:var(--accent); }
+      .folder-files {
+        display:flex; flex-direction:column;
+        position:absolute; bottom:calc(100% + 6px); left:0; width:max-content;
+        max-width:min(340px, calc(100vw - 40px)); max-height:50vh; overflow:hidden;
+        padding:4px; background:var(--surface); border:1px solid var(--line); border-radius:8px;
+        box-shadow:0 5px 18px #0002;
+      }
+      .folder-files button { grid-column:1 / -1; display:block; width:100%; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .folder-items { min-height:0; overflow:auto; flex:1 1 auto; }
+      .folder-title { flex:none; padding:8px 12px; background:var(--surface); color:var(--text); font-weight:650; border-bottom:1px solid var(--line); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .folder-files .folder-directory { display:flex; align-items:center; gap:8px; }
+      .folder-directory span { overflow:hidden; text-overflow:ellipsis; }
+      .folder-directory > svg { flex:none; }
+      .folder-directory .folder-arrow { margin-left:auto; flex:none; }
+      .folder-directory[aria-expanded="true"] { background:var(--hover); color:var(--accent); }
+      .folder-submenu { position:fixed; bottom:auto; z-index:3; }
+      .folder-controls { flex:none; display:flex; justify-content:space-between; padding:3px 2px 0; border-top:1px solid var(--line); margin-top:3px; background:var(--surface); }
+      .folder-files .folder-controls button { display:flex; align-items:center; justify-content:center; width:24px; height:24px; padding:3px; }
+      .folder-message { grid-column:1 / -1; padding:8px; }
       .save-info { display:grid; gap:3px; min-width:0; }
       .save-location { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
       .document-info { display:grid; gap:3px; flex:none; align-content:start; text-align:right; }
@@ -159,7 +248,7 @@
       }
       @media(max-width:650px) {
         header { grid-template-columns:minmax(0,1fr) auto; grid-template-areas:"title actions" "controls controls"; gap:8px; padding:10px 16px; }
-        .document { padding:32px 22px 64px; } footer { padding:9px 16px; } .hint { display:none; }
+        .document { --page-margin:22px; padding:32px var(--page-margin) 64px; } footer { padding:9px 16px; } .hint { display:none; }
       }
       @media print {
         .footnote-return { display:none; }
@@ -169,7 +258,7 @@
         .print-layout { position:static; visibility:visible; }
         .print-layout article.print-page { display:flex !important; min-height:var(--print-page-height, 256.5mm); }
         .print-page + .print-page { break-before:page; }
-        header, footer, .editor { display:none !important; }
+        header, footer, .editor, .document-actions { display:none !important; }
         main { overflow:visible; }
         .document, :host([data-wide]) .document { width:auto; max-width:none; padding:0; margin:0; zoom:1; color-scheme:light; --line:#d9d9d0; --quote-border:#a2b8a4; }
         article, article[hidden] { display:block !important; min-height:0; font-size:calc(11pt * var(--print-font-scale, 1)); line-height:1.5; }
@@ -187,7 +276,7 @@
           font-size:calc(10pt * var(--print-font-scale, 1)); line-height:1.4; padding:8pt; border:1px solid var(--line);
         }
         pre code { font-size:inherit; }
-        table { break-inside:avoid; }
+        table, .md-svg-image { break-inside:avoid; }
         article th { background:#eeede7 !important; print-color-adjust:exact; }
         thead { display:table-header-group; }
         tr { break-inside:avoid; }
@@ -203,7 +292,7 @@
             <svg class="syncing" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><path d="M20 7v4h-4M4 17v-4h4M4.9 9a7.5 7.5 0 0 1 12.5-3L20 9M4 15l2.6 3a7.5 7.5 0 0 0 12.5-3"/></svg>
             <svg class="sync-error" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><path d="M7 18H6a4 4 0 0 1-.6-8A6 6 0 0 1 17 8a5 5 0 0 1 1 10h-1M12 11v3m0 3h.01"/></svg>
           </span>
-          <span class="draft-label" hidden>Draft</span>
+          <button class="draft-label" type="button" hidden>Draft</button>
         </div>
         <div class="view-controls">
           <button class="width-toggle icon-button" type="button" aria-label="Wide document layout" aria-pressed="false" title="Switch to wide layout">
@@ -227,6 +316,7 @@
           </button>
         </div>
         <div class="actions">
+          <button class="help icon-button" type="button" aria-label="Markdown help" title="Markdown help (⌘/)">?</button>
           <button class="mode" type="button" title="Edit (t)">Edit</button>
           <button class="print icon-button" type="button" aria-label="Print" title="Print">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 8V3h10v5M7 17H4a1 1 0 0 1-1-1v-5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5a1 1 0 0 1-1 1h-3M7 14h10v7H7zM17 12h1"/></svg>
@@ -240,16 +330,64 @@
         </div>
       </header>
       <div class="document-scroll-area">
-        <main><div class="document"><article aria-label="Markdown document" tabindex="-1"></article><div class="editor" hidden></div></div></main>
+        <main><div class="document">
+          <div class="document-actions">
+            <button class="copy icon-button" type="button" aria-label="Copy" title="Copy">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 16H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v3"/><rect x="8" y="8" width="12" height="12" rx="1"/></svg>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><path d="m5 12 4 4L19 6"/></svg>
+            </button>
+          </div>
+          <article aria-label="Markdown document" tabindex="-1"></article><div class="editor" hidden></div>
+        </div></main>
       </div>
       <footer>
-        <div class="save-info"><span role="status" aria-live="polite"></span><span class="save-location"></span></div>
+        <div class="footer-left">
+          <div class="folder-picker" hidden>
+            <button class="folder-toggle icon-button" type="button" aria-label="Files in this folder" title="Files in this folder" aria-expanded="false" aria-controls="folder-files">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M3 19V5h6l2 2h10v12Z"/></svg>
+            </button>
+            <div id="folder-files" class="folder-files" role="group" aria-label="Markdown files in this folder" hidden></div>
+          </div>
+          <div class="save-info"><span role="status" aria-live="polite"></span><span class="save-location"></span></div>
+        </div>
         <div class="document-info">
           <span class="hint">t edit · Esc read</span>
           <span class="word-count"></span>
         </div>
       </footer>
-    </div>`;
+    </div>
+    <dialog class="markdown-help" aria-labelledby="markdown-help-title">
+      <div class="help-heading">
+        <strong id="markdown-help-title">Markdown</strong>
+        <form method="dialog"><button class="icon-button" aria-label="Close Markdown help">×</button></form>
+      </div>
+      <pre># Heading
+**Bold**  *Italic*  ~~Strike~~
+- List
+1. Numbered list
+- [ ] Task
+&gt; Quote
+[Link](url)
+![Alt text](image.svg)
+\`Inline code\`
+
+| A | B |
+| --- | --- |
+| 1 | 2 |
+
+\`\`\`mermaid
+pie title Time Allocation
+  "Coding": 50
+  "Meetings": 20
+  "Testing": 30
+\`\`\`</pre>
+    </dialog>`;
+  const help = root.querySelector('.markdown-help');
+  function toggleHelp() {
+    if (help.open) help.close();
+    else help.showModal();
+  }
+  root.querySelector('.help').addEventListener('click', toggleHelp);
   const preview = root.querySelector('article'), editorMount = root.querySelector('.editor');
   const zoomOut = root.querySelector('.zoom-out'), zoomReset = root.querySelector('.zoom-reset'), zoomIn = root.querySelector('.zoom-in');
   const fontSizeDown = root.querySelector('.font-size-down');
@@ -274,6 +412,9 @@
   const syncedIcon = sync.querySelector('.synced'), syncingIcon = sync.querySelector('.syncing');
   const syncError = sync.querySelector('.sync-error');
   const titleInput = root.querySelector('.filename');
+  const folderPicker = root.querySelector('.folder-picker');
+  const folderToggle = root.querySelector('.folder-toggle');
+  const folderFiles = root.querySelector('.folder-files');
   let renderedMarkdown, renderedImageBaseUrl, renderTimer;
   let totalWords = 0, selectedWords;
   titleInput.value = displayTitle(filename);
@@ -282,6 +423,12 @@
   const embedPrefix = crypto.getRandomValues(new Uint32Array(4)).join('-');
   const readTasks = new Map();
   let bindTasksFrom;
+  function imagePlaceholder(target, alt) {
+    const id = `${embedPrefix}-${embeddedImages.size}`;
+    embeddedImages.set(id, { target, alt });
+    return `<span data-md-embed="${id}"></span>`;
+  }
+  let showEditorNotes = false;
   const markdownParser = new marked.Marked({
     gfm:true, breaks:true,
     extensions:[{
@@ -307,12 +454,10 @@
         if (match) return { type:'inlineImage', ...match };
       },
       renderer(token) {
-        const id = `${embedPrefix}-${embeddedImages.size}`;
-        embeddedImages.set(id, token.target);
-        return `<span data-md-embed="${id}"></span>`;
+        return imagePlaceholder(token.target);
       }
     }]
-  }, MarkdownEditor.extendedMarkdown(embedPrefix), {
+  }, MarkdownEditor.extendedMarkdown(embedPrefix, () => showEditorNotes), {
     hooks:{
       processAllTokens(tokens) {
         prepareTasks(tokens, bindTasksFrom);
@@ -320,6 +465,9 @@
       }
     },
     renderer:{
+      image({ href, tokens }) {
+        return imagePlaceholder(href, this.parser.parseInline(tokens, this.parser.textRenderer));
+      },
       listitem(item) {
         if (!item.task) return false;
         const { taskId, checked, loose, tokens } = item;
@@ -411,14 +559,14 @@
   setZoom(100);
   applyTheme();
   systemTheme.addEventListener('change', applyTheme);
-  widthToggle.addEventListener('click', () => {
-    const wide = widthToggle.getAttribute('aria-pressed') === 'false';
+  function setWideLayout(wide) {
     widthToggle.setAttribute('aria-pressed', String(wide));
     widthToggle.title = wide ? 'Switch to standard width' : 'Switch to wide layout';
     host.toggleAttribute('data-wide', wide);
     setPrintOrientation(wide);
     if (editing) richEditor?.requestMeasure();
-  });
+  }
+  widthToggle.addEventListener('click', () => setWideLayout(!host.hasAttribute('data-wide')));
   fontSizeDown.addEventListener('click', () => setFontSize(fontSize - 0.5));
   fontSizeReset.addEventListener('click', () => setFontSize(defaultFontSize));
   fontSizeUp.addEventListener('click', () => setFontSize(fontSize + 0.5));
@@ -475,14 +623,28 @@
   function hasUnsavedChanges() {
     return markdown !== savedText || pendingFilename() !== savedFilename;
   }
+  function currentLocalFile() {
+    if (!isExtensionDocument && !isMarkdownFile) return;
+    if (!isExtensionDocument && location.protocol !== 'file:') return;
+    const target = sourceUrl?.startsWith('file:') ? sourceUrl : savedPath && MarkdownEditor.localFileUrl(savedPath);
+    if (!target) return;
+    const url = new URL(target);
+    url.hash = url.search = '';
+    if (/\.md$/i.test(url.pathname)) return url;
+  }
   function updateStatus() {
     const dirty = hasUnsavedChanges();
     const isDraft = storedDraft || dirty || (isExtensionDocument && !savedPath && !savedAsName);
     const syncing = typingTimer !== undefined || Boolean(draftWrite);
     const draftError = dirty && !syncing;
     const syncLabel = syncing ? 'Draft autosave pending' : draftError ? 'Draft has unsaved changes' : storedDraft ? 'Draft saved locally' : 'No unsaved changes';
-    document.title = `${dirty ? '• ' : ''}${displayTitle(pendingFilename())}`;
-    draftLabel.hidden = !isDraft;
+    document.title = displayTitle(pendingFilename());
+    const localFile = currentLocalFile();
+    folderPicker.hidden = !storageAvailable || !localFile;
+    draftLabel.hidden = !isDraft && !viewingOriginal;
+    draftLabel.disabled = !localFile || !storageAvailable;
+    draftLabel.textContent = isDraft ? 'Draft' : 'Original';
+    draftLabel.title = localFile ? (isDraft ? 'View the original file' : 'View the draft') : '';
     sync.setAttribute('aria-label', syncLabel);
     sync.title = syncLabel;
     syncedIcon.toggleAttribute('hidden', syncing || draftError);
@@ -560,17 +722,32 @@
     embeddedImages.clear();
     let html;
     bindTasksFrom = bindTasks ? source : undefined;
+    showEditorNotes = inline;
     try {
       html = inline ? markdownParser.parseInline(source) : markdownParser.parse(source);
     } finally {
       bindTasksFrom = undefined;
+      showEditorNotes = false;
     }
     const fragment = sanitize(html);
+    for (const link of fragment.querySelectorAll('a[data-md-wiki]')) {
+      link.dataset.mdLink = `[[${link.dataset.mdWiki}]]`;
+      link.removeAttribute('target');
+    }
     for (const placeholder of fragment.querySelectorAll('[data-md-embed]')) {
-      const target = embeddedImages.get(placeholder.dataset.mdEmbed);
-      if (target) placeholder.replaceWith(MarkdownEditor.createInlineImage(target, baseUrl));
+      const image = embeddedImages.get(placeholder.dataset.mdEmbed);
+      if (image) placeholder.replaceWith(MarkdownEditor.createInlineImage(image.target, baseUrl, image.alt));
     }
     embeddedImages.clear();
+    for (const code of fragment.querySelectorAll('pre > code.language-mermaid')) {
+      MarkdownEditor.showMermaid(code.parentElement, code.textContent);
+      code.parentElement.classList.add('md-mermaid');
+    }
+    for (const code of fragment.querySelectorAll('pre > code[class~="language-svg" i]')) {
+      const block = code.parentElement;
+      const image = MarkdownEditor.showSvg(block, code.textContent);
+      if (image) block.replaceWith(image);
+    }
     return fragment;
   }
   function render() {
@@ -584,11 +761,50 @@
     renderedMarkdown = markdown;
     renderedImageBaseUrl = baseUrl;
   }
-  function printDocument() {
+  async function printDocument() {
+    commitTitle();
     render();
-    document.title = displayTitle(pendingFilename());
+    const images = [...preview.querySelectorAll('.md-svg-image')];
+    if (images.length) await Promise.allSettled(images.map(image => image.decode()));
     window.print();
   }
+  const copyButton = root.querySelector('.copy');
+  const [copyIcon, copiedIcon] = copyButton.querySelectorAll('svg');
+  let copyFeedbackTimer;
+  copyButton.addEventListener('click', async () => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(markdown);
+      } else {
+        // Clipboard API access requires a secure context.
+        const field = document.createElement('textarea');
+        field.value = markdown;
+        field.readOnly = true;
+        field.style.cssText = 'position:fixed;opacity:0;pointer-events:none;';
+        root.append(field);
+        try {
+          field.select();
+          if (!document.execCommand('copy')) throw new Error('Copy failed');
+        } finally {
+          field.remove();
+          copyButton.focus({ preventScroll:true });
+        }
+      }
+      copyIcon.setAttribute('hidden', '');
+      copiedIcon.removeAttribute('hidden');
+      copyButton.title = 'Copied';
+    } catch {
+      copyIcon.removeAttribute('hidden');
+      copiedIcon.setAttribute('hidden', '');
+      copyButton.title = 'Copy failed';
+    }
+    clearTimeout(copyFeedbackTimer);
+    copyFeedbackTimer = setTimeout(() => {
+      copyIcon.removeAttribute('hidden');
+      copiedIcon.setAttribute('hidden', '');
+      copyButton.title = 'Copy';
+    }, 1800);
+  });
   let printLayout;
   function documentAnchor(href) {
     if (!href.startsWith('#')) return null;
@@ -598,6 +814,8 @@
     return preview.contains(anchor) ? anchor : null;
   }
   function openLink(source) {
+    const wiki = /^\[\[([^\]\n]+)\]\]$/.exec(source);
+    if (wiki) { openWikiLink(wiki[1].split('|')[0].trim()); return; }
     const fragment = sanitize(marked.parseInline(source, { gfm:true }));
     const href = fragment.querySelector('a[href]')?.getAttribute('href');
     if (!href) return;
@@ -613,6 +831,19 @@
     let url;
     try { url = new URL(href, document.baseURI); } catch { return; }
     if (['http:', 'https:', 'file:'].includes(url.protocol)) window.open(url.href, '_blank', 'noopener,noreferrer');
+  }
+  async function openWikiLink(target) {
+    const file = currentLocalFile();
+    if (!file) return;
+    try {
+      const url = await requestStorage('resolve-wiki-link', { url:file.href, target });
+      await switchFile(new URL(url));
+      const heading = target.indexOf('#');
+      if (heading >= 0) documentAnchor(`#${encodeURIComponent(target.slice(heading + 1))}`)?.scrollIntoView();
+    } catch {
+      saveNotice = 'Could not find the linked Markdown file.';
+      updateStatus();
+    }
   }
   function setEditing(value) {
     if (editing === value) return;
@@ -663,7 +894,7 @@
     const url = new URL(location.href);
     if (storedDraft) url.searchParams.set('draft', storedDraft.id);
     else url.searchParams.delete('draft');
-    history.replaceState(null, '', url);
+    history.replaceState(history.state, '', url);
   }
   async function persistDraft(snapshot) {
     try {
@@ -702,6 +933,258 @@
     });
     updateStatus();
   }
+  async function flushDraft() {
+    while (draftWrite) await draftWrite;
+    if (hasUnsavedChanges()) {
+      saveDraft();
+      await draftWrite;
+    }
+    return !hasUnsavedChanges();
+  }
+  const folderMenus = [];
+  let browsingFolder;
+  let folderHoverTimer;
+  function closeSubfolders(depth) {
+    clearTimeout(folderHoverTimer);
+    while (folderMenus.length > depth) {
+      const menu = folderMenus.pop();
+      menu.parentButton?.setAttribute('aria-expanded', 'false');
+      if (menu.element !== folderFiles) menu.element.remove();
+    }
+  }
+  function closeFolder() {
+    closeSubfolders(0);
+    browsingFolder = undefined;
+    folderFiles.hidden = true;
+    folderToggle.setAttribute('aria-expanded', 'false');
+  }
+  function showFolderMessage(message, menu = folderFiles) {
+    const notice = document.createElement('div');
+    notice.className = 'folder-message';
+    notice.setAttribute('aria-live', 'polite');
+    notice.textContent = message;
+    (menu.querySelector('.folder-items') ?? menu).replaceChildren(notice);
+    return notice;
+  }
+  async function switchFile(file, original = false) {
+    if (switchingFile || saveButton.disabled) return;
+    switchingFile = true;
+    try {
+      if (!await flushDraft()) throw new Error('Could not save the current draft.');
+      const result = await requestStorage('open-folder-file', { url:file.href, original });
+      // A user can continue editing while the next file is loading.
+      if (!await flushDraft()) throw new Error('Could not save the current draft.');
+      const destination = new URL(file);
+      destination.hash = destination.search = '';
+      const current = new URL(location.href);
+      current.hash = current.search = '';
+      if (destination.href !== current.href) {
+        location.assign(file.href);
+        return;
+      }
+      clearTimeout(typingTimer);
+      clearTimeout(renderTimer);
+      typingTimer = lastEditAt = typingInterval = undefined;
+      setEditing(false);
+      richEditor?.destroy();
+      richEditor = null;
+      storedDraft = result.draft;
+      sourceUrl = file.href;
+      browsingFolder = undefined;
+      savedPath = storedDraft?.savedPath ?? localMarkdownPath(file);
+      savedAsName = storedDraft?.savedAsName;
+      lastSaveHandle = undefined;
+      filename = savedFilename = storedDraft?.filename ?? decodeURIComponent(file.pathname.split('/').pop());
+      titleInput.value = displayTitle(filename);
+      markdown = savedText = storedDraft?.markdown ?? result.markdown;
+      autosaveBlocked = false;
+      viewingOriginal = original;
+      saveNotice = '';
+      history.replaceState({ ...history.state, markdownOriginal:original }, '');
+      closeFolder();
+      render();
+      root.querySelector('main').scrollTop = 0;
+      updateDraftUrl();
+      updateStatus();
+      (original ? draftLabel : folderToggle).focus({ preventScroll:true });
+    } catch (error) {
+      saveNotice = error.message === 'Could not save the current draft.'
+        ? error.message : 'Could not open the Markdown file.';
+      updateStatus();
+    } finally {
+      switchingFile = false;
+    }
+  }
+  function positionSubfolder(menu) {
+    if (!menu.parentButton) return;
+    const row = menu.parentButton.getBoundingClientRect();
+    const parent = menu.parentButton.closest('.folder-files').getBoundingClientRect();
+    const bounds = menu.element.getBoundingClientRect();
+    let left = parent.right - 3;
+    if (left + bounds.width > innerWidth - 8) left = parent.left - bounds.width + 3;
+    menu.element.style.left = `${Math.max(8, Math.min(left, innerWidth - bounds.width - 8))}px`;
+    menu.element.style.top = `${Math.max(8, Math.min(row.top, innerHeight - bounds.height - 8))}px`;
+  }
+  async function openSubfolder(parent, button, folder, focus = false) {
+    clearTimeout(folderHoverTimer);
+    const depth = folderMenus.indexOf(parent) + 1;
+    if (!depth) return;
+    if (folderMenus[depth]?.parentButton === button) {
+      if (focus) folderMenus[depth].element.querySelector('button')?.focus();
+      return;
+    }
+    closeSubfolders(depth);
+    const element = document.createElement('div');
+    element.className = 'folder-files folder-submenu';
+    element.setAttribute('role', 'group');
+    element.setAttribute('aria-label', `Files in ${button.title}`);
+    const menu = { element, folder, parentButton:button };
+    folderMenus.push(menu);
+    button.setAttribute('aria-expanded', 'true');
+    folderPicker.append(element);
+    element.addEventListener('pointerenter', () => clearTimeout(folderHoverTimer));
+    element.addEventListener('scroll', () => {
+      const depth = folderMenus.indexOf(menu);
+      if (depth >= 0) closeSubfolders(depth + 1);
+    }, true);
+    await renderFolder(menu);
+    if (focus && folderMenus.includes(menu)) element.querySelector('button')?.focus();
+  }
+  function addFolderRefresh(menu) {
+    if (menu.parentButton) return;
+    const controls = document.createElement('div');
+    controls.className = 'folder-controls';
+    const parent = document.createElement('button');
+    parent.type = 'button';
+    parent.className = 'folder-parent icon-button';
+    parent.setAttribute('aria-label', 'Parent folder');
+    parent.title = 'Parent folder';
+    parent.disabled = new URL('..', menu.folder).href === menu.folder.href;
+    parent.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 10 6-6 6 6M12 4v16"/></svg>';
+    parent.addEventListener('click', () => {
+      browsingFolder = menu.folder = new URL('..', menu.folder);
+      renderFolder(menu);
+    });
+    const refresh = document.createElement('button');
+    refresh.type = 'button';
+    refresh.className = 'folder-refresh icon-button';
+    refresh.setAttribute('aria-label', 'Refresh folder');
+    refresh.title = 'Refresh folder';
+    refresh.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M20 12a8 8 0 1 0-2.3 5.7"/></svg>';
+    refresh.addEventListener('click', () => renderFolder(menu, true));
+    controls.addEventListener('pointerenter', () => closeSubfolders(1));
+    controls.append(parent, refresh);
+    menu.element.append(controls);
+  }
+  async function renderFolder(menu, refresh = false) {
+    closeSubfolders(folderMenus.indexOf(menu) + 1);
+    menu.element.replaceChildren();
+    if (!menu.parentButton) {
+      const title = document.createElement('div');
+      title.className = 'folder-title';
+      title.setAttribute('role', 'heading');
+      title.setAttribute('aria-level', '2');
+      const name = menu.folder.pathname.split('/').filter(Boolean).at(-1);
+      title.textContent = name ? decodeURIComponent(name) : menu.folder.hostname || '/';
+      title.title = localMarkdownPath(menu.folder);
+      menu.element.append(title);
+    }
+    const items = document.createElement('div');
+    items.className = 'folder-items';
+    menu.element.append(items);
+    addFolderRefresh(menu);
+    const controls = menu.element.querySelector('.folder-controls');
+    controls?.querySelectorAll('button').forEach(button => { button.disabled = true; });
+    const loading = showFolderMessage('Loading files…', menu.element);
+    positionSubfolder(menu);
+    try {
+      const entries = await requestStorage('list-folder', { url:menu.folder.href, refresh });
+      if (!folderMenus.includes(menu) || !loading.isConnected) return;
+      const buttons = document.createDocumentFragment();
+      for (const { name, directory } of entries) {
+        const target = new URL(encodeURIComponent(name) + (directory ? '/' : ''), menu.folder);
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.title = name;
+        if (directory) {
+          button.className = 'folder-directory';
+          button.setAttribute('aria-label', name);
+          button.setAttribute('aria-expanded', 'false');
+          button.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 19V5h6l2 2h10v12Z"/></svg><span></span><svg class="folder-arrow" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" aria-hidden="true"><path d="m4 2 4 4-4 4"/></svg>';
+          button.querySelector('span').textContent = name;
+          button.addEventListener('click', () => {
+            browsingFolder = target;
+            loadFolder();
+          });
+          button.addEventListener('pointerenter', () => {
+            clearTimeout(folderHoverTimer);
+            folderHoverTimer = setTimeout(() => openSubfolder(menu, button, target), 180);
+          });
+          button.addEventListener('pointerleave', () => clearTimeout(folderHoverTimer));
+          button.addEventListener('keydown', event => {
+            if (event.key !== 'ArrowRight') return;
+            event.preventDefault();
+            openSubfolder(menu, button, target, true);
+          });
+        } else {
+          button.textContent = button.title = displayTitle(name);
+          if (target.href === currentLocalFile()?.href) button.setAttribute('aria-current', 'true');
+          button.addEventListener('click', () => switchFile(target));
+          button.addEventListener('pointerenter', () => closeSubfolders(folderMenus.indexOf(menu) + 1));
+        }
+        buttons.append(button);
+      }
+      items.replaceChildren(buttons);
+      if (!entries.length) showFolderMessage('No Markdown files or subfolders.', menu.element);
+    } catch {
+      if (!folderMenus.includes(menu) || !loading.isConnected) return;
+      showFolderMessage('Could not read this folder.', menu.element);
+    }
+    if (controls) {
+      controls.querySelector('.folder-parent').disabled = new URL('..', menu.folder).href === menu.folder.href;
+      controls.querySelector('.folder-refresh').disabled = false;
+    }
+    positionSubfolder(menu);
+  }
+  function loadFolder() {
+    const file = currentLocalFile();
+    if (!file) return;
+    closeSubfolders(0);
+    folderFiles.hidden = false;
+    folderToggle.setAttribute('aria-expanded', 'true');
+    const menu = { element:folderFiles, folder:browsingFolder ?? new URL('.', file) };
+    folderMenus.push(menu);
+    renderFolder(menu);
+  }
+  folderToggle.addEventListener('click', () => {
+    if (!folderFiles.hidden) { closeFolder(); return; }
+    loadFolder();
+  });
+  folderPicker.addEventListener('keydown', event => {
+    const button = event.composedPath().find(node => node instanceof HTMLButtonElement);
+    const index = folderMenus.findIndex(menu => menu.element === button?.closest('.folder-files'));
+    if (index < 0) return;
+    if (event.key === 'ArrowLeft' && index > 0) {
+      event.preventDefault();
+      const parent = folderMenus[index].parentButton;
+      closeSubfolders(index);
+      parent.focus();
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const buttons = Array.from(folderMenus[index].element.querySelectorAll('button'));
+      const offset = event.key === 'ArrowDown' ? 1 : -1;
+      buttons[(buttons.indexOf(button) + offset + buttons.length) % buttons.length]?.focus();
+    }
+  });
+  folderFiles.addEventListener('scroll', () => closeSubfolders(1), true);
+  window.addEventListener('resize', closeFolder);
+  draftLabel.addEventListener('click', () => {
+    const file = currentLocalFile();
+    if (file) switchFile(file, draftLabel.textContent === 'Draft');
+  });
+  window.addEventListener('pointerdown', event => {
+    if (!event.composedPath().includes(folderPicker)) closeFolder();
+  });
   async function downloadMarkdown(snapshot) {
     const id = await requestStorage('start-save', snapshot);
     let result = await requestStorage('save-status', { id });
@@ -741,7 +1224,7 @@
     return { state:'complete', filename:lastSaveHandle.name };
   }
   async function save(saveAs = true) {
-    if (saveButton.disabled) return;
+    if (saveButton.disabled || switchingFile) return;
     commitTitle();
     const snapshot = { filename, markdown };
     saveButton.disabled = downloadButton.disabled = true;
@@ -816,7 +1299,6 @@
   window.addEventListener('beforeprint', () => {
     // Chromium can reject Trusted Types callbacks while dispatching this event.
     document.documentElement.style.setProperty('overflow', 'visible', 'important');
-    document.title = displayTitle(pendingFilename());
     printLayout?.remove();
     printLayout = MarkdownEditor.paginateFootnotes(preview, root);
   });
@@ -827,7 +1309,19 @@
     updateStatus();
   });
   modeButton.addEventListener('click', () => setEditing(!editing));
+  root.addEventListener('drop', event => {
+    // Keep CodeMirror and Chrome from opening or inserting a dropped image file.
+    if (![...(event.dataTransfer?.files ?? [])].some(file => file.type.startsWith('image/'))) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }, true);
   preview.addEventListener('click', event => {
+    const wiki = event.target.closest('a[data-md-wiki]');
+    if (wiki) {
+      event.preventDefault();
+      openWikiLink(wiki.dataset.mdWiki);
+      return;
+    }
     const href = event.target.closest('a[href^="#"]')?.getAttribute('href');
     if (!href) return;
     event.preventDefault();
@@ -858,6 +1352,25 @@
   document.addEventListener('selectionchange', countReadingSelection);
   window.addEventListener('keydown', event => {
     if (event.isComposing) return;
+    if ((event.ctrlKey || event.metaKey) && event.key === '/') {
+      event.preventDefault();
+      toggleHelp();
+      return;
+    }
+    if (help.open) return;
+    if (event.key === 'Escape' && !folderFiles.hidden) {
+      if (folderMenus.length > 1) {
+        const parent = folderMenus.at(-1).parentButton;
+        closeSubfolders(folderMenus.length - 1);
+        parent.focus();
+        event.preventDefault();
+        return;
+      }
+      closeFolder();
+      folderToggle.focus();
+      event.preventDefault();
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') { event.preventDefault(); save(); return; }
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'p') {
       event.preventDefault();
@@ -883,13 +1396,13 @@
     printStyle.textContent = `@page { size:A4 ${wide ? 'landscape' : 'portrait'}; margin:20mm; }
       @media print { html, body { height:auto!important; background:#fff!important; } }`;
   }
-  setPrintOrientation(false);
+  setWideLayout(isTextFile);
   document.head.append(printStyle);
   render();
   if (location.hash) documentAnchor(location.hash)?.scrollIntoView();
   updateStatus();
   if (storageAvailable) setInterval(saveDraft, 30000);
-  if (isExtensionDocument) {
+  if (isExtensionDocument && !activeFile) {
     setEditing(true);
     if (!storedDraft) {
       titleInput.focus();

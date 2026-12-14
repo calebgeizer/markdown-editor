@@ -7,7 +7,7 @@ const source='# Heading\n\nA **bold** paragraph with *italic* and ~~strike~~.\n\
  try {
   const page=await browser.newPage({viewport:{width:1280,height:900},acceptDownloads:true});
   const errors=[],requests=[];page.on('pageerror',e=>errors.push(e.message));
-  await page.route('**/*',route=>{requests.push(route.request().url());return route.fulfill({contentType:'text/html',body:'<pre>'+source.replaceAll('&','&amp;').replaceAll('<','&lt;')+'</pre>'});});
+  await page.route('**/*',route=>{requests.push(route.request().url());return route.fulfill({contentType:'text/plain; charset=utf-8',body:source});});
   await page.goto('http://markdown.test/notes.md');
   await page.evaluate(()=>{
     let savedPath;
@@ -35,7 +35,7 @@ const source='# Heading\n\nA **bold** paragraph with *italic* and ~~strike~~.\n\
       throw new Error('Unexpected extension request '+type);
     };
   });
-  for(const script of ['vendor/marked.js','vendor/purify.js','vendor/markdown-editor.js','save-picker.js','viewer.js'])await page.addScriptTag({path:base+'/'+script});
+  for(const script of ['vendor/marked.js','vendor/purify.js','vendor/mermaid.js','vendor/markdown-editor.js','save-picker.js','viewer.js'])await page.addScriptTag({path:base+'/'+script});
   async function download(saveAs=true){
     if(saveAs){
       const count=await page.evaluate(()=>window.downloadRequests);
@@ -183,13 +183,16 @@ const source='# Heading\n\nA **bold** paragraph with *italic* and ~~strike~~.\n\
       window.dispatchEvent(new Event('afterprint'));
     };
   });
+  await title.fill('Renamed report.md');
   await page.getByRole('button',{name:'Print',exact:true}).click();
   await editor.click();await page.keyboard.press('ControlOrMeta+a');await page.keyboard.insertText('# Latest heading');
+  await title.fill('Updated report');
   await page.keyboard.press('ControlOrMeta+p');
   assert.deepEqual(await page.evaluate(()=>window.printedHeadings),['New heading','Latest heading'],
     'the current preview must be rendered before the print dialog starts');
-  assert.deepEqual(await page.evaluate(()=>window.printedTitles),['notes','notes'],
-    'the print dialog must receive the title without the Markdown extension');
+  assert.deepEqual(await page.evaluate(()=>window.printedTitles),['Renamed report','Updated report'],
+    'printing must use the current title, including before the title field loses focus');
+  await title.fill('notes');
   await editor.click();await page.keyboard.press('ControlOrMeta+a');await page.keyboard.insertText('# Browser menu heading');
   await page.waitForFunction(()=>document.querySelector('body > div').shadowRoot.querySelector('article h1')?.textContent==='Browser menu heading');
   await page.setViewportSize({width:390,height:844});assert.ok(await page.locator('.document').evaluate(e=>e.getBoundingClientRect().width<=390));
@@ -213,6 +216,72 @@ const source='# Heading\n\nA **bold** paragraph with *italic* and ~~strike~~.\n\
   assert.match(await editor.innerText(),/!\[\[https:\/\/images.test\/sample.svg\]\]/,'clicking an image must reveal the editable path');
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('article img.md-inline-image').evaluate(async image=>{await image.decode();return image.naturalWidth;}),48);
+  await page.getByRole('button',{name:'Edit',exact:true}).click();
+  await editor.press('ControlOrMeta+a');
+  await page.keyboard.insertText('![Chart alt text](../sample.svg)\n');
+  assert.equal(await editor.getByRole('img',{name:'Chart alt text'}).getAttribute('src'),'http://markdown.test/sample.svg');
+  await editor.press('Escape');
+  assert.equal(await page.locator('article').getByRole('img',{name:'Chart alt text'}).getAttribute('src'),'http://markdown.test/sample.svg');
+
+  await page.getByRole('button',{name:'Markdown help'}).click();
+  await page.getByRole('dialog',{name:'Markdown'}).waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog',{name:'Markdown'}).waitFor({state:'hidden'});
+
+  await page.getByRole('button',{name:'Edit',exact:true}).click();
+  for (const [input, output] of [
+    ['Name,Value\r\n"A, B",2', '| Name | Value |\n| --- | --- |\n| A, B | 2 |'],
+    ['Name\tValue\nA\t2', '| Name | Value |\n| --- | --- |\n| A | 2 |']
+  ]) {
+    await editor.press('ControlOrMeta+a');
+    await editor.evaluate((element, text) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain', text);
+      element.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+    }, input);
+    assert.equal(await download(), output);
+  }
+  await editor.press('ControlOrMeta+a');
+  await page.keyboard.insertText('```mermaid\npie title Time Allocation\n  "Coding": 50\n  "Meetings": 20\n  "Testing": 30\n```\nAfter the chart');
+  const liveDiagram = editor.locator('.md-mermaid-image');
+  await liveDiagram.waitFor();
+  assert.doesNotMatch(await editor.innerText(), /pie title Time Allocation/);
+  await editor.press('ArrowUp');
+  assert.match(await editor.innerText(), /pie title Time Allocation/);
+  await editor.press('ArrowDown');
+  await liveDiagram.click();
+  assert.match(await editor.innerText(), /pie title Time Allocation/);
+  await editor.press('Escape');
+  await page.locator('article .md-mermaid-image').evaluate(image=>image.decode());
+
+  await page.keyboard.press('t');
+  await editor.press('ControlOrMeta+a');
+  const svg = '<svg width="24" height="24">\n<title>Sample SVG</title><circle cx="12" cy="12" r="10"/>\n</svg>';
+  await editor.evaluate((element, source) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', source);
+    element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles:true, cancelable:true }));
+  }, svg);
+  const liveSvg = editor.getByRole('img', { name:'Sample SVG' });
+  await liveSvg.evaluate(image => image.decode());
+  assert.doesNotMatch(await editor.innerText(), /<svg/);
+  await liveSvg.click();
+  assert.match(await editor.innerText(), /<svg/);
+  await editor.press('Escape');
+  await page.evaluate(() => {
+    const print = window.print;
+    window.print = () => {
+      const article = document.querySelector('body > div').shadowRoot.querySelector('article');
+      const image = article?.querySelector('.md-svg-image');
+      window.printedSvg = !!image?.naturalWidth && !article.querySelector('code.language-svg');
+      window.print = print;
+    };
+  });
+  await page.getByRole('button', { name:'Print', exact:true }).click();
+  await page.waitForFunction(() => window.printedSvg !== undefined);
+  assert.equal(await page.evaluate(() => window.printedSvg), true);
+
+
   await page.keyboard.press('t');await editor.waitFor();
   const arrowResults=[
     ['Left','one top\n|one two\none end','one top\n| two\none end'],
@@ -267,6 +336,16 @@ const source='# Heading\n\nA **bold** paragraph with *italic* and ~~strike~~.\n\
   await tableRows.nth(1).locator('.md-table-cell').first().click();
   assert.equal(await page.locator('.md-table-source').innerText(),'| **First** | `a\\|b` |');
   assert.equal(await tableRows.count(),2,'other rows must stay rendered while editing one row');
+  await editor.press('ArrowUp');
+  assert.equal(await page.locator('.md-table-source').innerText(),'| :--- | ---: |');
+  await editor.press('ArrowUp');
+  assert.equal(await page.locator('.md-table-source').innerText(),'| Name | Value |');
+  await editor.press('ArrowDown');
+  assert.equal(await page.locator('.md-table-source').innerText(),'| :--- | ---: |');
+  await editor.press('ArrowDown');
+  assert.equal(await page.locator('.md-table-source').innerText(),'| **First** | `a\\|b` |');
+  await page.locator('.cm-line').filter({hasText:/^After$/}).click();
+  await tableRows.nth(1).locator('.md-table-cell').first().click();
   await page.keyboard.insertText('New ');
   await page.keyboard.press('ArrowDown');
   assert.equal(await page.locator('.md-table-source').innerText(),'| | Second |','moving the caret must switch the editable row');
@@ -344,6 +423,12 @@ const source='# Heading\n\nA **bold** paragraph with *italic* and ~~strike~~.\n\
   await editor.press('Tab');
   await page.keyboard.insertText('Extra');
   assert.equal((await download()).trimEnd(),'| Name | Value |  |\n| :--- | ---: | --- |\n| First | \`a\\|b\` | Extra |\n\nAfter');
+  await editor.click();await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.insertText('| A | B |\n| :--- | ---: |\n| 1 | 2 |');
+  await editor.press('End');
+  await page.keyboard.type('|');
+  assert.equal(await download(),'| A | B |  |\n| :--- | ---: | --- |\n| 1 | 2 ||');
+  assert.equal(await editor.locator('.md-table-header .md-table-cell').count(),3);
   await editor.click();await page.keyboard.press('ControlOrMeta+a');
   await page.keyboard.insertText('First line\nSecond line\n\\newpage\nNext page\n{{< pagebreak >}}\nLast page\n\n```\n\\newpage\n```');
   assert.equal(await editor.locator('.md-page-break').count(),2,'both standalone page markers must preview outside code');
@@ -432,6 +517,111 @@ const source='# Heading\n\nA **bold** paragraph with *italic* and ~~strike~~.\n\
   assert.ok(Math.abs(firstReferencePage.footerGap)<1,'the footnote must sit at the bottom of the page');
   assert.equal(printedNotes.reduce((count,page)=>count+page.count,0),1,'repeated references must print one note');
   assert.equal(await page.locator('.print-layout').count(),0);
+  await page.getByRole('button',{name:'Edit',exact:true}).click();
+  await editor.press('ControlOrMeta+a');
+  await page.keyboard.insertText('Plain text\n'.repeat(60)+'Last line');
+  const beforeEnter=await editor.locator('.cm-line').last().evaluate(line=>{
+    const scroller=line.closest('main');
+    const {height}=line.getBoundingClientRect();
+    const caret=document.createRange();
+    caret.selectNodeContents(line);
+    scroller.scrollTop+=caret.getBoundingClientRect().bottom-scroller.getBoundingClientRect().bottom+3.5*height+5;
+    return {scrollTop:scroller.scrollTop, height};
+  });
+  await editor.press('Enter');
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.equal(await main.evaluate(element=>element.scrollTop),beforeEnter.scrollTop,
+    'Enter must stay put while the new line is above the bottom scroll margin');
+  await editor.press('Enter');
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  const enterScroll=await main.evaluate(element=>element.scrollTop)-beforeEnter.scrollTop;
+  assert.ok(Math.abs(enterScroll-beforeEnter.height/2)<=2,
+    'Enter must start scrolling two lines before the original threshold');
+  for (const [raw, rendered] of [['`code`','code'], ['*italic*','italic'], ['~~strike~~','strike'],
+    ['<https://example.com>','https://example.com']]) {
+    await editor.press('ControlOrMeta+a');
+    await page.keyboard.insertText('Before '+raw);
+    assert.equal(await editor.innerText(),'Before '+raw);
+    await page.keyboard.insertText('.');
+    assert.equal(await editor.innerText(),'Before '+rendered+'.');
+    await editor.press('ArrowLeft');
+    assert.equal(await editor.innerText(),'Before '+raw+'.');
+  }
+  await editor.press('ControlOrMeta+a');
+  await page.keyboard.insertText('`this`');
+  await editor.press('ArrowLeft');
+  await editor.press('Shift+ArrowLeft');
+  await editor.press('Shift+ArrowLeft');
+  assert.equal(await editor.locator('.md-inline-code').textContent(),'this');
+  assert.equal(await editor.locator('.md-inline-code-background').textContent(),'th',
+    'only the unselected part of the code span should have a background over the selection layer');
+  await page.locator('.cm-selectionBackground').first().waitFor();
+  await editor.press('ControlOrMeta+a');
+  const jsonLd='<script type="application/ld+json">{"@type":"Thing"}</script>';
+  const scripts=jsonLd+'\n<script type="module">const x = 1;</script>\n'+
+    '<script type="text/typescript">const x: number = 1;</script>\n'+
+    '<script type="text/html"><em>template</em></script>';
+  await page.keyboard.insertText('```html\n'+scripts+'\n```');
+  assert.equal((await editor.locator('.language-json').allTextContents()).join(''),'{"@type":"Thing"}');
+  assert.equal((await editor.locator('.language-typescript').allTextContents()).join(''),'const x: number = 1;');
+  await editor.press('Escape');
+  assert.equal(await preview.locator('code').textContent(),scripts+'\n');
+  assert.equal(await preview.locator('script').count(),0);
+  assert.equal(await preview.locator('.language-json').innerText(),'{"@type":"Thing"}');
+  assert.equal(await preview.locator('.language-javascript').innerText(),'const x = 1;');
+  assert.equal(await preview.locator('.language-xml').innerText(),'<em>template</em>');
+  await page.getByRole('button',{name:'Edit',exact:true}).click();
+  await editor.press('ControlOrMeta+a');
+  await page.keyboard.insertText('```text\n'+jsonLd+'\n```\n\n```\n'+jsonLd+'\n```');
+  assert.equal(await editor.locator('.md-code-line .hljs-attr').filter({hasText:'"@type"'}).count(),2);
+  await editor.press('Escape');
+  assert.equal(await preview.locator('code .language-json').count(),2);
+
+  const textPage=await browser.newPage();
+  await textPage.route('**/notes.txt',route=>route.fulfill({contentType:'text/plain',body:'# Text heading'}));
+  async function openTextFile() {
+    await textPage.goto('http://markdown.test/notes.txt');
+    for (const script of ['vendor/marked.js','vendor/purify.js','vendor/mermaid.js','vendor/markdown-editor.js','viewer.js']) {
+      await textPage.addScriptTag({path:base+'/'+script});
+    }
+  }
+  await openTextFile();
+  await textPage.getByRole('button',{name:'Dismiss Markdown prompt'}).click();
+  assert.equal(await textPage.getByRole('button',{name:'Open as Markdown'}).count(),0);
+  assert.equal(await textPage.locator('body > pre').innerText(),'# Text heading');
+  await openTextFile();
+  await textPage.getByRole('button',{name:'Open as Markdown'}).click();
+  assert.equal(await textPage.locator('article h1').innerText(),'Text heading');
+  const widthToggle=textPage.getByRole('button',{name:'Wide document layout'});
+  assert.equal(await widthToggle.getAttribute('aria-pressed'),'true');
+  await widthToggle.click();
+  assert.equal(await widthToggle.getAttribute('aria-pressed'),'false');
+  assert.equal(await textPage.getByRole('textbox',{name:'File title'}).inputValue(),'notes');
+  await textPage.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable:true,
+      value:{ writeText:async value => { window.copiedMarkdown=value; } }
+    });
+  });
+  const copy=textPage.locator('.document-actions > .copy');
+  await copy.click();
+  assert.equal(await textPage.evaluate(()=>window.copiedMarkdown),'# Text heading');
+  await textPage.getByRole('button',{name:'Edit',exact:true}).click();
+  await textPage.getByRole('textbox',{name:'Markdown live preview'}).press('ControlOrMeta+a');
+  await textPage.keyboard.insertText('**Unsaved Markdown**');
+  await copy.click();
+  assert.equal(await textPage.evaluate(()=>window.copiedMarkdown),'**Unsaved Markdown**');
+  for (const [path, contentType, body] of [
+    ['page.md','text/html','<pre># HTML page</pre>'],
+    ['page.md.html','text/plain','# HTML filename']
+  ]) {
+    await textPage.route('**/'+path,route=>route.fulfill({contentType,body}));
+    await textPage.goto('http://markdown.test/'+path);
+    await textPage.addScriptTag({path:base+'/viewer.js'});
+    assert.equal(await textPage.getByRole('textbox',{name:'File title'}).count(),0);
+    assert.match(await textPage.locator('body').innerText(),/^# HTML/);
+  }
+  await textPage.close();
   assert.deepEqual(errors,[]);
   console.log('Passed: source-preserving edit/save; marker reveal; inline links and Command-click; headings; single newline; undo/redo; reading/editing toggle; table row previews; print preparation; mobile layout; interactive checklists and shorthand; no unexpected network requests or JS errors.');
  }finally{await browser.close();}

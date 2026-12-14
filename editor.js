@@ -1,4 +1,4 @@
-import { EditorState, EditorSelection, Prec } from '@codemirror/state';
+import { EditorState, EditorSelection, Prec, StateField, Text } from '@codemirror/state';
 import { EditorView, Decoration, ViewPlugin, WidgetType, keymap, drawSelection } from '@codemirror/view';
 import {
   cursorGroupLeft, cursorGroupRight, cursorLineUp, cursorLineDown,
@@ -8,10 +8,18 @@ import {
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { syntaxTree, syntaxHighlighting, HighlightStyle } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
+import scrollbarStyles from './scrollbars.css';
+export { scrollbarStyles };
 import { createInlineImage, matchInlineImage } from './inline-image.js';
-import { codeHighlightRanges, headingIdPattern, highlightPattern, shortcodeEmoji } from './extended-markdown.js';
+import { codeHighlightRanges, headingIdPattern, highlightPattern, shortcodeEmoji, wikiLinkPattern, notePattern } from './extended-markdown.js';
 
 export { createInlineImage, localFileUrl, matchInlineImage } from './inline-image.js';
+import { delimitedRows } from './pasted-table.js';
+import { showMermaid } from './mermaid-preview.js';
+
+import { pastedSvg, showSvg } from './svg-preview.js';
+export { showMermaid } from './mermaid-preview.js';
+export { showSvg } from './svg-preview.js';
 export { extendedMarkdown } from './extended-markdown.js';
 export { paginateFootnotes } from './print-layout.js';
 
@@ -83,7 +91,25 @@ const highlightSyntax = {
   }]
 };
 
-const markdownExtensions = [inlineImageSyntax, pageBreakSyntax, bareTaskSyntax, highlightSyntax];
+const wikiSyntax = {
+  defineNodes:['WikiLink', 'PrivateNote'],
+  parseInline:[{
+    name:'WikiLink', before:'Link',
+    parse(context, next, from) {
+      if (next !== 91) return -1;
+      const match = wikiLinkPattern.exec(context.slice(from, context.end));
+      return match ? context.addElement(context.elt('WikiLink', from, from + match[0].length)) : -1;
+    }
+  }, {
+    name:'PrivateNote', before:'Emphasis',
+    parse(context, next, from) {
+      if (next !== 37) return -1;
+      const match = notePattern.exec(context.slice(from, context.end));
+      return match ? context.addElement(context.elt('PrivateNote', from, from + match[0].length)) : -1;
+    }
+  }]
+};
+const markdownExtensions = [inlineImageSyntax, wikiSyntax, pageBreakSyntax, bareTaskSyntax, highlightSyntax];
 const taskParser = markdownLanguage.parser.configure(markdownExtensions);
 
 function taskBullet(marker) {
@@ -183,22 +209,106 @@ class EmojiPreview extends WidgetType {
 }
 
 class InlineImage extends WidgetType {
-  constructor(from, target, baseUrl) {
+  constructor(from, target, baseUrl, render) {
     super();
     this.from = from;
     this.target = target;
     this.baseUrl = baseUrl;
+    this.render = render;
   }
   eq(other) { return this.from === other.from && this.target === other.target && this.baseUrl === other.baseUrl; }
   toDOM(view) {
-    const element = createInlineImage(this.target, this.baseUrl);
+    let element;
+    if (this.render) {
+      const content = this.render(this.target, this.baseUrl);
+      element = content.childNodes.length === 1 && content.firstElementChild;
+      if (!element) {
+        element = document.createElement('span');
+        element.append(content);
+      }
+    } else {
+      element = createInlineImage(this.target, this.baseUrl);
+    }
     element.addEventListener('mousedown', event => event.preventDefault());
     element.addEventListener('click', () => {
-      view.dispatch({ selection:{ anchor:this.from + 3 } });
+      view.dispatch({ selection:{ anchor:this.from + 2 } });
       view.focus();
     });
     return element;
   }
+}
+
+class DiagramPreview extends WidgetType {
+  constructor(language, source, from) {
+    super();
+    this.language = language;
+    this.source = source;
+    this.from = from;
+  }
+  eq(other) { return this.language === other.language && this.source === other.source && this.from === other.from; }
+  toDOM(view) {
+    const diagram = document.createElement('div');
+    diagram.className = `md-diagram md-${this.language}`;
+    diagram.addEventListener('mousedown', event => event.preventDefault());
+    diagram.addEventListener('click', () => {
+      view.dispatch({ selection:{ anchor:this.from } });
+      view.focus();
+    });
+    const show = this.language === 'svg' ? showSvg : showMermaid;
+    show(diagram, this.source);
+    return diagram;
+  }
+}
+
+// A block replacement belongs in a state field so CodeMirror can measure its height.
+function diagramBlocks(state) {
+  const ranges = [];
+  syntaxTree(state).iterate({
+    enter({ name, node }) {
+      if (name !== 'FencedCode') return;
+      const info = node.getChild('CodeInfo');
+      const language = info && /^(mermaid|svg)(?:\s|$)/i.exec(state.doc.sliceString(info.from, info.to))?.[1].toLowerCase();
+      if (!language) return false;
+      const closing = node.lastChild;
+      if (closing?.name !== 'CodeMark' || closing.from <= info.to) return false;
+      const from = state.doc.lineAt(node.from).from;
+      const to = state.doc.lineAt(node.to).to;
+      if (state.selection.ranges.some(range => range.from <= to && range.to >= from)) return false;
+      const source = node.getChildren('CodeText').map(part => state.doc.sliceString(part.from, part.to)).join('');
+      ranges.push(Decoration.replace({ block:true, widget:new DiagramPreview(language, source, node.from) }).range(from, to));
+      return false;
+    }
+  });
+  return Decoration.set(ranges);
+}
+
+const diagramPreview = StateField.define({
+  create:diagramBlocks,
+  update(blocks, transaction) {
+    return transaction.docChanged || transaction.selection || syntaxTree(transaction.startState) !== syntaxTree(transaction.state)
+      ? diagramBlocks(transaction.state) : blocks;
+  },
+  provide:field => EditorView.decorations.from(field)
+});
+
+function enterHiddenLine(view, forward) {
+  const { state } = view;
+  const range = state.selection.main;
+  if (!range.empty || state.selection.ranges.length !== 1) return false;
+  const line = state.doc.lineAt(range.head);
+  const adjacent = line.number + (forward ? 1 : -1);
+  if (adjacent < 1 || adjacent > state.doc.lines) return false;
+  const next = state.doc.line(adjacent);
+  const contentStart = next.from + next.text.length - next.text.trimStart().length;
+  const node = syntaxTree(state).resolveInner(contentStart, 1);
+  let hidden = node.name === 'TableDelimiter' && node.parent?.name === 'Table';
+  if (!hidden) state.field(diagramPreview).between(next.from, next.to, () => { hidden = true; });
+  if (!hidden) return false;
+  const moved = view.moveVertically(range, forward);
+  if (moved.head !== range.head && state.doc.lineAt(moved.head).number === line.number) return false;
+  const anchor = Math.min(next.from + range.head - line.from, next.to);
+  view.dispatch({ selection:{ anchor }, scrollIntoView:true, userEvent:'select' });
+  return true;
 }
 
 function tableAlignments(state, table) {
@@ -278,10 +388,21 @@ const repairTableSyntax = EditorState.transactionFilter.of(transaction => {
   if (transaction.isUserEvent('undo') || transaction.isUserEvent('redo')) return transaction;
   const { startState, newDoc, newSelection, changes } = transaction;
   const lines = new Set();
+  const expandedRows = new Set();
   if (transaction.docChanged && transaction.isUserEvent('input')) {
-    changes.iterChangedRanges((_from, _to, from, to) => {
-      const first = newDoc.lineAt(from).number, last = newDoc.lineAt(to).number;
-      if (first === last && !transaction.isUserEvent('input.paste')) return;
+    changes.iterChangedRanges((oldFrom, oldTo, from, to) => {
+      const next = newDoc.lineAt(from);
+      const first = next.number, last = newDoc.lineAt(to).number;
+      if (first === last) {
+        const previous = startState.doc.lineAt(oldFrom);
+        if (oldTo <= previous.to && rowCells(next.text).length > rowCells(previous.text).length) {
+          const start = previous.from + previous.text.length - previous.text.trimStart().length;
+          let row = syntaxTree(startState).resolveInner(start, 1);
+          while (row && row.name !== 'TableRow') row = row.parent;
+          if (row) expandedRows.add(first);
+        }
+        if (!expandedRows.has(first) && !transaction.isUserEvent('input.paste')) return;
+      }
       for (let n = first; n <= last; n++) lines.add(n);
     });
   }
@@ -312,11 +433,13 @@ const repairTableSyntax = EditorState.transactionFilter.of(transaction => {
     tree ??= transaction.docChanged ? taskParser.parse(newDoc.toString()) : syntaxTree(startState);
     if (isLiteralBlock(tree, header) || isLiteralBlock(tree, line)) continue;
     const labels = rowCells(header.text), markers = separatorCells(divider.text);
-    const width = Math.max(labels.length, markers.length);
-    repair(header, pad(labels, width, ''), labels.length < width);
+    const extraWidth = expandedRows.has(number) && number > divider.number ? rowCells(line.text).length : 0;
+    const width = Math.max(labels.length, markers.length, extraWidth);
+    const shortHeader = labels.length < width;
+    repair(header, pad(labels, width, ''), shortHeader);
     const brokenDivider = markers.length < width || markers.length !== rowCells(divider.text).length;
     repair(divider, pad(markers.map(marker => marker.replace(/-+/, dashes => dashes.padEnd(3, '-'))), width, '---'), brokenDivider);
-    if (number > divider.number && isTableRow(line.text) && !separatorCells(line.text)) {
+    if (number > divider.number && !expandedRows.has(number) && isTableRow(line.text) && !separatorCells(line.text)) {
       const cells = rowCells(line.text);
       repair(line, pad(cells, width, ''), cells.length < width);
     }
@@ -573,6 +696,7 @@ function tableMouseSelection(view, event) {
 function decorations(view, imageBaseUrl, renderCell, codeHighlights) {
   const { state } = view;
   const ranges = [], lines = new Map();
+  const selections = state.selection.ranges.filter(range => !range.empty);
   const selectedLines = state.selection.ranges.map(range => ({
     from:state.doc.lineAt(range.from).from, to:state.doc.lineAt(range.to).to
   }));
@@ -595,11 +719,7 @@ function decorations(view, imageBaseUrl, renderCell, codeHighlights) {
     if (reveal) mark(from, to, 'md-syntax');
     else ranges.push(Decoration.replace(widget ? { widget } : {}).range(from, to));
   };
-  const visitChildren = (node, callback) => {
-    for (let child = node.firstChild; child; child = child.nextSibling) callback(child);
-  };
-
-  const hideLinkSuffix = (from, to, reveal) => {
+  const hideMultiline = (from, to, reveal) => {
     // View-plugin replacements cannot span a line break.
     for (let start = from; start < to;) {
       const end = Math.min(state.doc.lineAt(start).to, to);
@@ -608,11 +728,23 @@ function decorations(view, imageBaseUrl, renderCell, codeHighlights) {
     }
   };
 
-  let inlineLink;
   for (const visible of view.visibleRanges) syntaxTree(state).iterate({
     from:visible.from, to:visible.to,
     enter(cursor) {
       const node = cursor.node, { name, from, to } = node;
+      if (name === 'WikiLink') {
+        const source = state.sliceDoc(from, to);
+        const alias = source.indexOf('|');
+        const labelFrom = alias < 0 ? from + 2 : from + alias + 1;
+        hide(from, labelFrom, undefined, revealInlineSource(from, to));
+        hide(to - 2, to, undefined, revealInlineSource(from, to));
+        mark(labelFrom, to - 2, 'md-link', { 'data-md-link':source, title:'⌘-click to open link' });
+        return false;
+      }
+      if (name === 'PrivateNote') {
+        mark(from, to, 'md-private-note');
+        return false;
+      }
       if ((name === 'TableHeader' || name === 'TableRow' || name === 'TableDelimiter') && node.parent?.name === 'Table') {
         if (active(from, to)) {
           lineClass(from, 'md-table-source');
@@ -638,22 +770,27 @@ function decorations(view, imageBaseUrl, renderCell, codeHighlights) {
         if (state.sliceDoc(end, end + 1) === ' ') end++;
         hide(from, end);
       }
-      if (name === 'StrongEmphasis' || name === 'Emphasis' || name === 'Strikethrough' || name === 'InlineCode') {
-        const className = { StrongEmphasis:'md-bold', Emphasis:'md-italic', Strikethrough:'md-strike', InlineCode:'md-inline-code' }[name];
-        mark(from, to, className);
+      const emphasisClass = { StrongEmphasis:'md-bold', Emphasis:'md-italic', Strikethrough:'md-strike' }[name];
+      if (emphasisClass) mark(from, to, emphasisClass);
+      if (name === 'InlineCode') {
+        const start = node.firstChild.to, end = node.lastChild.from;
+        mark(start, end, 'md-inline-code');
+        // Paint the code background only where it won't cover CodeMirror's selection layer.
+        let position = start;
+        for (const selection of selections) {
+          if (selection.to <= position) continue;
+          if (selection.from >= end) break;
+          mark(position, selection.from, 'md-inline-code-background');
+          position = Math.min(end, selection.to);
+        }
+        mark(position, end, 'md-inline-code-background');
       }
-      if (name === 'EmphasisMark' || name === 'StrikethroughMark' || name === 'CodeMark') {
-        const parent = node.parent;
-        const reveal = parent?.name === 'StrongEmphasis'
-          ? revealInlineSource(parent.from, parent.to)
-          : inlineLink?.reveal;
-        hide(from, to, undefined, reveal);
+      if (/^(?:Emphasis|Strikethrough|Highlight|Subscript|Superscript)Mark$/.test(name) ||
+          (name === 'CodeMark' && node.parent?.name === 'InlineCode')) {
+        hide(from, to, undefined, revealInlineSource(node.parent.from, node.parent.to));
       }
       if (name === 'Highlight' || name === 'Subscript' || name === 'Superscript') {
         mark(from, to, `md-${name.toLowerCase()}`);
-      }
-      if (/^(?:Highlight|Subscript|Superscript)Mark$/.test(name)) {
-        hide(from, to, undefined, revealInlineSource(node.parent.from, node.parent.to));
       }
       if (name === 'Emoji') {
         const emoji = shortcodeEmoji(state.sliceDoc(from, to));
@@ -663,7 +800,7 @@ function decorations(view, imageBaseUrl, renderCell, codeHighlights) {
         const task = node.nextSibling?.getChild('TaskMarker');
         if (task) {
           hide(from, task.from, undefined, revealTaskSource(from, task.to));
-        } else if (!/^\d/.test(state.sliceDoc(from, to))) hide(from, to, new Bullet());
+        } else if (!/^\d/.test(state.sliceDoc(from, to))) hide(from, to, new Bullet(), revealInlineSource(from, to));
       }
       if (name === 'TaskMarker') {
         const bullet = taskBullet(node);
@@ -675,32 +812,32 @@ function decorations(view, imageBaseUrl, renderCell, codeHighlights) {
         hide(from, to, new InlineImage(from, target, imageBaseUrl), revealInlineSource(from, to));
         return false;
       }
-      if (name === 'Link') {
+      if (name === 'Link' || name === 'Image') {
         const opening = node.firstChild;
         const closing = node.lastChild;
         const labelEnd = node.getChild('LinkMark', 'LinkMark');
-        if (opening?.name === 'LinkMark' && closing?.name === 'LinkMark' &&
-            labelEnd && state.sliceDoc(closing.from, closing.to) === ')') {
+        const inline = closing?.name === 'LinkMark' && state.sliceDoc(closing.from, closing.to) === ')';
+        // An unfinished inline link can parse as a shortcut reference followed by '('.
+        if (!inline && state.sliceDoc(to, to + 1) === '(') return;
+        if (name === 'Image' && inline && state.doc.lineAt(from).to >= to) {
+          hide(from, to, new InlineImage(from, state.sliceDoc(from, to), imageBaseUrl, renderCell), revealInlineSource(from, to));
+          return false;
+        }
+        if (opening?.name === 'LinkMark' && labelEnd) {
           const reveal = revealInlineSource(from, to);
-          inlineLink = { from, to, reveal };
           hide(opening.from, opening.to, undefined, reveal);
-          hideLinkSuffix(labelEnd.from, to, reveal);
-          mark(opening.to, labelEnd.from, 'md-link', {
+          hideMultiline(labelEnd.from, to, reveal);
+          mark(opening.to, labelEnd.from, name === 'Link' ? 'md-link' : 'md-image', name === 'Link' && inline ? {
             'data-md-link':state.sliceDoc(from, to),
             title:'⌘-click to open link'
-          });
-          return;
+          } : undefined);
         }
-        // An unfinished inline link can parse as a shortcut reference followed by '('.
-        if (state.sliceDoc(to, to + 1) === '(') return;
       }
-      if (name === 'Link' || name === 'Image') {
-        visitChildren(node, child => {
-          if (child.name === 'LinkMark' || child.name === 'URL' || child.name === 'LinkTitle') hide(child.from, child.to);
-        });
-        mark(from, to, name === 'Link' ? 'md-link' : 'md-image');
-        // Children are handled here so link markers are never replaced twice.
-        return false;
+      if (name === 'Escape') hide(from, from + 1, undefined, revealInlineSource(from, to));
+      if (name === 'Autolink') {
+        const reveal = revealInlineSource(from, to);
+        hide(from, from + 1, undefined, reveal);
+        hide(to - 1, to, undefined, reveal);
       }
       if (name === 'Autolink' || (name === 'URL' && node.parent?.name !== 'Link' && node.parent?.name !== 'Image')) {
         mark(from, to, 'md-link', {
@@ -714,11 +851,11 @@ function decorations(view, imageBaseUrl, renderCell, codeHighlights) {
         const last = state.doc.lineAt(Math.min(to, visible.to));
         for (let number = first.number; number <= last.number; number++) lineClass(state.doc.line(number).from, 'md-code-line');
         const info = node.getChild('CodeInfo');
-        if (info) {
+        if (info || name === 'FencedCode') {
           if (!codeHighlights.has(from)) {
             const parts = node.getChildren('CodeText');
             const source = parts.map(part => state.doc.sliceString(part.from, part.to)).join('');
-            const tokens = codeHighlightRanges(source, state.sliceDoc(info.from, info.to));
+            const tokens = codeHighlightRanges(source, info && state.sliceDoc(info.from, info.to));
             const highlights = [];
             let offset = 0;
             for (const part of parts) {
@@ -740,12 +877,12 @@ function decorations(view, imageBaseUrl, renderCell, codeHighlights) {
           }
         }
       }
-      if (name === 'CodeInfo') hide(from, to);
-      if (name === 'HorizontalRule') lineClass(from, 'md-rule');
+      if (name === 'CodeInfo' || (name === 'CodeMark' && node.parent?.name === 'FencedCode')) hide(from, to);
+      if (name === 'HorizontalRule') {
+        hide(from, to);
+        lineClass(from, 'md-rule');
+      }
       if (name === 'PageBreak') hide(from, to, new PageBreakPreview());
-    },
-    leave({ name, from, to }) {
-      if (name === 'Link' && inlineLink?.from === from && inlineLink.to === to) inlineLink = undefined;
     }
   });
   for (const [from, names] of lines) ranges.push(Decoration.line({ class:[...names].join(' ') }).range(from));
@@ -812,7 +949,8 @@ const theme = EditorView.theme({
   '.md-subscript':{ verticalAlign:'sub', fontSize:'.75em' },
   '.md-superscript':{ verticalAlign:'super', fontSize:'.75em' },
   '.md-syntax':{ color:'var(--syntax)', fontWeight:'400', textDecoration:'none' },
-  '.md-inline-code':{ fontFamily:'ui-monospace,SFMono-Regular,Consolas,monospace', fontSize:'.9em', backgroundColor:'var(--panel)', borderRadius:'3px' },
+  '.md-inline-code':{ fontFamily:'ui-monospace,SFMono-Regular,Consolas,monospace', fontSize:'.9em' },
+  '.md-inline-code-background':{ backgroundColor:'var(--panel)', borderRadius:'3px' },
   '.md-code-line':{
     fontFamily:'ui-monospace,SFMono-Regular,Consolas,monospace', fontSize:'.88em', padding:'0 12px',
     // Let the selection layer under the line show through.
@@ -820,7 +958,10 @@ const theme = EditorView.theme({
   },
   '.md-quote':{ borderLeft:'3px solid var(--quote-border)', paddingLeft:'14px', color:'var(--muted)' },
   '.md-link':{ color:'var(--accent)', textDecoration:'underline', textUnderlineOffset:'3px' },
+  '.md-private-note':{ color:'var(--subtle)' },
   '.md-image':{ color:'var(--subtle)' }, '.md-bullet':{ color:'var(--subtle)' },
+  '.md-diagram':{ minHeight:'1.5em', cursor:'text' },
+  '.md-mermaid-image, .md-svg-image':{ display:'block', maxWidth:'100%', height:'auto' },
   '.md-inline-image':{ maxWidth:'100%', height:'auto', verticalAlign:'middle', cursor:'text' },
   '.md-page-break':{ display:'inline-flex', width:'100%', alignItems:'center', gap:'8px', color:'var(--subtle)', fontSize:'12px' },
   '.md-page-break::before, .md-page-break::after':{ content:'""', flex:'1', borderTop:'1px dashed var(--line)' },
@@ -867,6 +1008,13 @@ function selectedMarkdown(state) {
   return state.selection.ranges.filter(range => !range.empty).map(range => state.sliceDoc(range.from, range.to));
 }
 
+function blockGap(doc, position, direction) {
+  const adjacent = direction < 0 ? doc.sliceString(Math.max(0, position - 2), position)
+    : doc.sliceString(position, position + 2);
+  if (!adjacent || (direction < 0 ? adjacent.endsWith('\n\n') : adjacent.startsWith('\n\n'))) return '';
+  return (direction < 0 ? adjacent.endsWith('\n') : adjacent.startsWith('\n')) ? '\n' : '\n\n';
+}
+
 export function createEditor(parent, source, onChange, openLink, getImageBaseUrl, onSelectionChange, renderCell) {
   const view = new EditorView({
     parent,
@@ -874,8 +1022,14 @@ export function createEditor(parent, source, onChange, openLink, getImageBaseUrl
     root:parent.getRootNode(),
     state:EditorState.create({ doc:source, extensions:[
       markdown({ base:markdownLanguage, extensions:markdownExtensions }), normalizeTaskShorthand, history(), drawSelection(),
-      EditorView.lineWrapping, livePreview(getImageBaseUrl, renderCell), extendTableAlignment, repairTableSyntax, theme,
+      EditorView.lineWrapping,
+      // Anchor the Copy button's clearance to the first document line, independent of the viewport.
+      EditorView.decorations.of(Decoration.set([Decoration.line({ class:'cm-document-first-line' }).range(0)])),
+      diagramPreview, livePreview(getImageBaseUrl, renderCell), extendTableAlignment, repairTableSyntax, theme,
+      EditorView.scrollMargins.of(view => ({ bottom:2 * view.defaultLineHeight })),
       Prec.highest(keymap.of([
+        { key:'ArrowUp', run:view => enterHiddenLine(view, false) },
+        { key:'ArrowDown', run:view => enterHiddenLine(view, true) },
         { key:'Tab', run:view => tableKey(view, 'Tab') },
         { key:'Enter', run:view => tableKey(view, 'Enter') },
         { key:'Delete', run:view => removeEmptyTableColumn(view, false) },
@@ -885,6 +1039,36 @@ export function createEditor(parent, source, onChange, openLink, getImageBaseUrl
       EditorView.contentAttributes.of({ 'aria-label':'Markdown live preview', spellcheck:'true' }),
       EditorView.mouseSelectionStyle.of(tableMouseSelection),
       EditorView.domEventHandlers({
+        paste(event, view) {
+          const { state } = view;
+          const range = state.selection.main;
+          if (range.empty && isLiteralBlock(syntaxTree(state), state.doc.lineAt(range.from))) return false;
+          const clipboard = event.clipboardData;
+          const plain = clipboard?.getData('text/plain') ?? '';
+          const svg = pastedSvg(clipboard?.getData('image/svg+xml')) ?? pastedSvg(plain);
+          const before = blockGap(state.doc, range.from, -1);
+          const after = blockGap(state.doc, range.to, 1);
+          let block;
+          if (svg) {
+            const fence = '`'.repeat(Math.max(2, ...Array.from(svg.matchAll(/^ {0,3}(`+)[ \t]*$/gm), match => match[1].length)) + 1);
+            block = `${fence}svg\n${svg}\n${fence}${after.startsWith('\n') ? '' : '\n'}`;
+          } else {
+            const rows = delimitedRows(plain);
+            if (!rows) return false;
+            const [header, ...body] = rows;
+            const escape = cell => cell.trim().replace(/&/g, '&amp;').replace(/</g, '&lt;')
+              .replace(/[\\|`*_[\]~]/g, '\\$&').replace(/\n/g, '<br>');
+            block = [header, header.map(() => '---'), ...body].map(row => formatTableRow(row.map(escape))).join('\n');
+          }
+          const insert = Text.of((before + block + after).split('\n'));
+          event.preventDefault();
+          view.dispatch({
+            changes:{ from:range.from, to:range.to, insert },
+            selection:{ anchor:range.from + insert.length },
+            userEvent:'input.paste', scrollIntoView:true
+          });
+          return true;
+        },
         mousedown(event) {
           if (!commandClickedLink(event)) return false;
           // Keep the caret from moving and replacing the label before the click.
@@ -915,6 +1099,7 @@ export function createEditor(parent, source, onChange, openLink, getImageBaseUrl
     ] })
   });
   return {
+    destroy:() => view.destroy(),
     focus:() => view.focus(),
     blur:() => view.contentDOM.blur(),
     requestMeasure:() => view.requestMeasure(),

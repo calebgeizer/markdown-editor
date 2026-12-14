@@ -1,5 +1,11 @@
+importScripts('storage-client.js');
+
 let database;
 let creatingDownloadDocument;
+let draftOperations = Promise.resolve();
+let draftMigration;
+const draftPrefix = 'markdownDraft:';
+const draftMigrationKey = 'markdownDraftMigrationComplete';
 
 function ensureDownloadDocument() {
   if (!creatingDownloadDocument) {
@@ -61,6 +67,7 @@ function openDatabase() {
       };
       request.onsuccess = () => {
         const db = request.result;
+        db.onclose = () => { database = undefined; };
         db.onversionchange = () => {
           db.close();
           database = undefined;
@@ -91,6 +98,119 @@ async function transact(stores, mode, operation) {
     complete
   ]);
   return result;
+}
+
+async function migrateDrafts() {
+  const storage = chrome.storage.local;
+  if ((await storage.get(draftMigrationKey))[draftMigrationKey]) return;
+  const drafts = await transact('drafts', 'readonly', transaction => read(transaction.objectStore('drafts').getAll()));
+  const entries = Object.fromEntries(drafts.map(draft => [draftPrefix + draft.id, draft]));
+  await storage.set({ ...entries, [draftMigrationKey]: true });
+}
+
+function withDraftStorage(operation) {
+  const result = draftOperations.then(async () => {
+    draftMigration ??= migrateDrafts().catch(error => {
+      console.warn('Could not migrate older Markdown drafts.', error);
+    });
+    await draftMigration;
+    return operation(chrome.storage.local);
+  });
+  draftOperations = result.catch(() => {});
+  return result;
+}
+
+const folderReads = new Map();
+
+function cachedFolder(folder, refresh = false) {
+  if (folderReads.has(folder.href)) return folderReads.get(folder.href);
+  const operation = (async () => {
+    const key = `markdownFolderEntries:${folder.href}`;
+    if (!refresh) {
+      const cached = (await chrome.storage.session.get(key))[key];
+      if (cached) return cached;
+    }
+    const names = await listFolder(folder);
+    await chrome.storage.session.set({ [key]:names });
+    return names;
+  })().finally(() => folderReads.delete(folder.href));
+  folderReads.set(folder.href, operation);
+  return operation;
+}
+
+async function listFolder(folder) {
+  // Chrome only exposes directory listings through navigation, not fetch().
+  const tab = await chrome.tabs.create({ url:folder.href, active:false });
+  try {
+    await new Promise((resolve, reject) => {
+      const finish = error => {
+        clearTimeout(timeout);
+        chrome.tabs.onUpdated.removeListener(updated);
+        chrome.tabs.onRemoved.removeListener(removed);
+        error ? reject(error) : resolve();
+      };
+      const updated = (id, change, current) => {
+        if (current.url === 'about:blank') return;
+        if (id === tab.id && change.status === 'complete') {
+          finish(current.url === folder.href ? undefined : new Error('Could not load the folder.'));
+        }
+      };
+      const removed = id => {
+        if (id === tab.id) finish(new Error('The folder tab was closed.'));
+      };
+      const timeout = setTimeout(() => finish(new Error('Reading the folder timed out.')), 10000);
+      chrome.tabs.onUpdated.addListener(updated);
+      chrome.tabs.onRemoved.addListener(removed);
+      // Navigation can finish before tabs.create() resolves.
+      chrome.tabs.get(tab.id).then(current => updated(tab.id, { status:current.status }, current), finish);
+    });
+    const response = await chrome.tabs.sendMessage(tab.id, { type:'read-folder-listing' }, { frameId:0 });
+    if (!response?.ok) throw new Error('Could not read the folder.');
+    return response.entries.sort((a, b) => Number(b.directory) - Number(a.directory) ||
+      a.name.localeCompare(b.name, undefined, { numeric:true }));
+  } finally {
+    await chrome.tabs.remove(tab.id).catch(() => {});
+  }
+}
+
+async function resolveWikiLink(source, target) {
+  const path = target.split('#')[0].trim().replaceAll('\\', '/');
+  if (!path || /^[a-z][a-z\d+.-]*:/i.test(path) || path.startsWith('/')) {
+    throw new Error('Expected a relative Markdown link.');
+  }
+  const filename = /\.md$/i.test(path) ? path : `${path}.md`;
+  const encoded = filename.split('/').map(encodeURIComponent).join('/');
+  const current = new URL('.', source);
+  const tried = new Set();
+  async function exists(url) {
+    if (tried.has(url.href)) return false;
+    tried.add(url.href);
+    try { return (await fetch(url.href, { cache:'no-store' })).ok; } catch { return false; }
+  }
+  const local = new URL(encoded, current);
+  if (await exists(local)) return local.href;
+  // Bare note names may live in a child folder, as in Obsidian vaults.
+  if (!path.includes('/')) {
+    const queue = [current];
+    for (let index = 0; index < queue.length && index < 200; index++) {
+      let entries;
+      try { entries = await cachedFolder(queue[index]); } catch { continue; }
+      const match = entries.find(entry => !entry.directory && entry.name.toLowerCase() === filename.toLowerCase());
+      if (match) return new URL(encodeURIComponent(match.name), queue[index]).href;
+      for (const entry of entries) {
+        if (entry.directory && !entry.name.startsWith('.') && entry.name !== 'node_modules') {
+          queue.push(new URL(`${encodeURIComponent(entry.name)}/`, queue[index]));
+        }
+      }
+    }
+  }
+  // Vault-relative paths can start above the currently opened document.
+  for (let folder = new URL('..', current); ; folder = new URL('..', folder)) {
+    const candidate = new URL(encoded, folder);
+    if (await exists(candidate)) return candidate.href;
+    if (new URL('..', folder).href === folder.href) break;
+  }
+  throw new Error('Could not find the linked Markdown file.');
 }
 
 async function handleMessage(message, sender) {
@@ -134,23 +254,62 @@ async function handleMessage(message, sender) {
         store.put([entry, ...recent.filter(file => file.url !== entry.url)].slice(0, 5), 'recent');
       });
     }
+    case 'list-folder':
+    case 'resolve-wiki-link':
+    case 'open-folder-file': {
+      const file = new URL(message.url);
+      const caller = new URL(sender.url);
+      const listing = message.type === 'list-folder';
+      const folder = new URL('.', file);
+      const fromViewer = caller.href.split(/[?#]/)[0] === chrome.runtime.getURL('new.html');
+      if (sender.frameId !== 0 || file.protocol !== 'file:' ||
+          (!(listing && file.pathname.endsWith('/')) && !/\.md$/i.test(file.pathname)) ||
+          (!fromViewer && (caller.protocol !== 'file:' || !/\.md$/i.test(caller.pathname) ||
+            file.hostname !== caller.hostname))) {
+        throw new Error('Expected a local folder or Markdown file.');
+      }
+      file.hash = file.search = '';
+      if (message.type === 'resolve-wiki-link') return resolveWikiLink(file, message.target);
+      if (message.type === 'list-folder') {
+        return cachedFolder(folder, message.refresh === true);
+      }
+      if (!message.original) {
+        const path = localMarkdownPath(file);
+        const draft = await withDraftStorage(async storage => {
+          const records = await storage.get(null);
+          return Object.entries(records)
+            .filter(([key, draft]) => key.startsWith(draftPrefix) &&
+              (draft.sourceUrl?.split(/[?#]/)[0] === file.href || draft.savedPath === path))
+            .map(([, draft]) => draft)
+            .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+        });
+        if (draft) return { draft };
+      }
+      const response = await fetch(file.href, { cache:'no-store' });
+      if (!response.ok) throw new Error('Could not read the Markdown file.');
+      return { markdown:await response.text() };
+    }
     case 'list-files':
-      return transact(['drafts', 'history'], 'readonly', async transaction => {
-        const [drafts, recent] = await Promise.all([
-          read(transaction.objectStore('drafts').getAll()),
-          read(transaction.objectStore('history').get('recent'))
-        ]);
-        return {
-          drafts: drafts.sort((a, b) => b.updatedAt - a.updatedAt).map(({ id, filename }) => ({ id, filename })),
-          recent: recent ?? []
-        };
+      return withDraftStorage(async storage => {
+        const entries = await storage.get(null);
+        const drafts = Object.entries(entries)
+          .filter(([key]) => key.startsWith(draftPrefix))
+          .map(([, draft]) => draft)
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .map(({ id, filename }) => ({ id, filename }));
+        const recent = await transact('history', 'readonly', transaction => read(transaction.objectStore('history').get('recent')))
+          .catch(error => console.warn('Could not load recently opened Markdown files.', error));
+        return { drafts, recent: recent ?? [] };
       });
     case 'get-draft':
-      return transact('drafts', 'readonly', transaction => read(transaction.objectStore('drafts').get(message.id)));
+      return withDraftStorage(async storage => {
+        const key = draftPrefix + message.id;
+        return (await storage.get(key))[key];
+      });
     case 'save-draft':
-      return transact('drafts', 'readwrite', async transaction => {
-        const store = transaction.objectStore('drafts');
-        const current = message.id ? await read(store.get(message.id)) : undefined;
+      return withDraftStorage(async storage => {
+        const key = draftPrefix + message.id;
+        const current = message.id ? (await storage.get(key))[key] : undefined;
         if (message.id && !current) return null;
         const draft = {
           id: current && current.revision === message.revision ? current.id : crypto.randomUUID(),
@@ -162,16 +321,16 @@ async function handleMessage(message, sender) {
           sourceUrl: message.sourceUrl,
           updatedAt: Date.now()
         };
-        store.put(draft);
+        await storage.set({ [draftPrefix + draft.id]: draft });
         return draft;
       });
     case 'delete-draft':
-      return transact('drafts', 'readwrite', async transaction => {
-        const store = transaction.objectStore('drafts');
-        const current = await read(store.get(message.id));
+      return withDraftStorage(async storage => {
+        const key = draftPrefix + message.id;
+        const current = (await storage.get(key))[key];
         if (!current) return true;
         if (message.revision !== undefined && current.revision !== message.revision) return false;
-        store.delete(message.id);
+        await storage.remove(key);
         return true;
       });
   }

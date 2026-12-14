@@ -1,0 +1,23 @@
+* {
+  scrollbar-width:thin;
+  scrollbar-color:color-mix(in srgb, var(--muted, #5c625a) 30%, transparent) transparent;
+}
+
+@supports selector(::-webkit-scrollbar) {
+  * { scrollbar-width:auto; scrollbar-color:auto; }
+  *::-webkit-scrollbar { width:6px; height:6px; }
+  *::-webkit-scrollbar-track,
+  *::-webkit-scrollbar-corner { background:transparent; }
+  *::-webkit-scrollbar-track:vertical { margin:4px 0; }
+  *::-webkit-scrollbar-track:horizontal { margin:0 4px; }
+  *::-webkit-scrollbar-thumb {
+    background:color-mix(in srgb, var(--muted, #5c625a) 30%, transparent);
+    border-radius:999px;
+    min-height:24px;
+    min-width:24px;
+  }
+  *:hover::-webkit-scrollbar-thumb {
+    background:color-mix(in srgb, var(--muted, #5c625a) 50%, transparent);
+  }
+  *::-webkit-scrollbar-button { display:none; width:0; height:0; }
+}
